@@ -37,7 +37,6 @@ the landing page as the website (`web/`, `mkdocs.yml`, hosted from `deploy/site`
 
 ### Deliberately deferred
 
-- Native Windows sandbox (AppContainer / Job Objects): Windows is supported through WSL2 only.
 - Package managers other than Homebrew (Scoop, winget, apt).
 
 ## Next on the roadmap
@@ -50,7 +49,9 @@ In the owner's agreed order of payoff (see also `docs/ROADMAP.md`):
    handoff between devices.
 3. **Plugin marketplace:** `vmax plugin install <git-url>` with pinned hashes and signature checks.
 4. **Voice and computer use:** push-to-talk with local Whisper; desktop control with per-app approval.
-5. **Native Windows sandbox.**
+5. **Native Windows sandbox:** in progress on `claude/nifty-mayer-xbhb6y`
+   (`security/sandbox_windows.rs`, tested by the `windows` CI job). Still to do: Windows release
+   archives + `install.ps1`, and hooks/daemon/eval/cloud without a POSIX shell.
 
 ## How the owner works
 

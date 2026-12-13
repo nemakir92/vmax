@@ -734,6 +734,14 @@ fn trust(cwd: &std::path::Path) -> Result<()> {
 
 #[tokio::main]
 async fn main() {
+    // The Windows sandbox runs commands through this binary: `vmax __sandbox-exec <spec>`.
+    // Handle it before anything else (no settings, no logging, no terminal setup).
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if args.get(1).map(String::as_str) == Some(sandbox::HELPER_ARG) {
+            std::process::exit(sandbox::helper_main(&args[2..]));
+        }
+    }
     let cli = Cli::parse();
     // Which surface this process is, for the usage log (a value set by a parent, such as the
     // daemon starting a job, is kept).

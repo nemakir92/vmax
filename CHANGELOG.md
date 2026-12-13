@@ -3,6 +3,25 @@
 All notable changes. Versions follow [semantic versioning](https://semver.org); before 1.0, minor
 versions may change behaviour.
 
+## Unreleased
+**Native Windows sandbox**
+- Shell commands, checks and language servers on Windows run inside an AppContainer, in a Job
+  Object. Each project gets its own container that can write only to the workspace and the
+  configured caches. It cannot read the user profile or credential folders, has no network
+  unless `sandbox.network` is on, and has no clipboard or desktop access. Its whole process tree
+  is killed when the command ends, times out or is interrupted. Bypass mode now works on
+  Windows, since a working sandbox exists there. See [docs/SECURITY.md](docs/SECURITY.md#os-sandbox-securitysandboxrs).
+- New setting `sandbox.readable_paths` (Windows only): extra folders the sandbox may read, such
+  as toolchains. Folders on `PATH` are readable automatically.
+- On Windows, commands run in PowerShell (`pwsh` 7 when installed, else Windows PowerShell;
+  `VMAX_SHELL` can pick `cmd.exe`) instead of a `/bin/sh` that does not exist there, and the
+  system prompt tells the model which shell it has. Git for Windows' bash cannot run inside an
+  AppContainer, so it is refused while sandboxed.
+- A workspace that is (or holds) the home folder, a credential folder or `~/.vmax` is refused
+  on Windows, with a message to open a project folder: Windows does not let a deny entry take
+  access back from an AppContainer, so such a folder is never granted.
+- A `windows` CI job tests the sandbox on a real Windows machine.
+
 ## 0.15.0
 **More from `/usage`**
 - Any period: `/usage 30d`, `week`, `month`, `last-month`, `2026-11`, `yesterday`, `all`, with a

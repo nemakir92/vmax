@@ -67,10 +67,11 @@ pub fn build(info: &PromptInfo) -> String {
         p.push('\n');
     }
     p.push_str(&format!(
-        "\n# Environment\nWorking directory: {}\nPlatform: {} ({})\nDate: {}\nModel: {}\nShell sandbox: {}\n{}\n",
+        "\n# Environment\nWorking directory: {}\nPlatform: {} ({})\nShell: {}\nDate: {}\nModel: {}\nShell sandbox: {}\n{}\n",
         info.cwd.display(),
         std::env::consts::OS,
         std::env::consts::ARCH,
+        crate::security::sandbox::Shell::detect().describe(),
         chrono::Local::now().format("%Y-%m-%d"),
         info.model,
         if info.sandboxed { "on (writes limited to the workspace; network may be blocked)" } else { "off" },
