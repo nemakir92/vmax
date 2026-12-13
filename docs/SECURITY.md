@@ -43,6 +43,15 @@ Paths are resolved lexically and then canonicalised through the deepest existing
 ### OS sandbox (`security/sandbox.rs`)
 * **Linux, via bubblewrap:** `--ro-bind / /` plus `--bind` for the workspace roots and configured caches. It adds a private `/tmp`, new PID/IPC/UTS namespaces, `--unshare-net` unless `sandbox.network: true`, and tmpfs over credential directories and `~/.vmax`. It uses `--die-with-parent` and `--new-session`, the latter preventing TIOCSTI terminal injection.
 * **macOS, via sandbox-exec:** a generated Seatbelt profile that denies `file-write*` outside the workspace, temp dirs and caches, denies reading and writing the credential directories, and applies `(deny network*)` unless network is enabled.
+* **Windows, via an AppContainer inside a Job Object** (`security/sandbox_windows.rs`). `vmax` re-runs itself as a small helper (`vmax __sandbox-exec <spec>`) that sets up the container and starts the shell in it:
+  * Each set of workspace roots gets its own AppContainer profile (`vmax.sandbox.<hash>`), so a container that was given one project's folder cannot write to another project.
+  * An AppContainer can read only what is granted to it or to "ALL APPLICATION PACKAGES" (Windows and Program Files, by default). V-max grants write access to the workspace and the `writable_paths` caches. It grants read access to `readable_paths` (toolchains, `~/.gitconfig`) and to the folders on `PATH`, never to the home folder itself or a folder holding a credential directory. The rest of the user profile stays out of reach.
+  * Credential directories and `~/.vmax` get an explicit *deny* entry for the container whenever it could otherwise reach them, for example when the workspace contains them. Explicit deny entries win over inherited grants.
+  * Grants are written into the folders' ACLs once and kept, since rewriting a large tree's ACL on every command would be slow. They name only that project's container, so they give nothing to other programs.
+  * No network capability is granted unless `sandbox.network` is on. With it on, the container gets `internetClient`, `internetClientServer` and `privateNetworkClientServer`. Windows never lets an AppContainer reach `localhost`, even with network on.
+  * The Job Object kills the whole process tree when the command ends, times out or is interrupted (including background children), and blocks clipboard, desktop, global-atom and other UI access.
+  * The command gets a private temp folder (`%LOCALAPPDATA%\Packages\vmax.sandbox.<hash>\AC\Temp`) and sees `VMAX_SANDBOX=appcontainer`.
+  * The shell is Git for Windows' bash when installed, else `cmd.exe`; `VMAX_SHELL` picks another. WSL's `bash.exe` is never used, because it would run the command in a Linux VM outside the sandbox.
 * `sandbox.mode`: `auto` (the default) uses the sandbox if it works and warns once if it does not; `required` refuses to run commands without one; `off` can only be set by user settings or the CLI. **Bypass mode refuses to start without a working sandbox** unless `--dangerously-skip-sandbox` is given, which is meant for disposable containers.
 * The sandbox is probed at startup, because bwrap can be installed but unusable (for example in containers without user namespaces).
 
@@ -65,7 +74,7 @@ Teammates are ordinary agents under the same controls. They inherit the permissi
 ### Known limitations (Phase 1)
 * Checkpoints track edits made through `Write`/`Edit`. Shell-made changes need `/snapshot` (git-based) or a worktree.
 * Redaction is pattern-based, so it reduces risk but cannot guarantee that no secret leaks. Keep production secrets out of developer workspaces.
-* There is no native Windows sandbox yet. On Windows, run V-max inside WSL2 with bubblewrap.
+* The Windows sandbox leaves the rest of the filesystem readable where Windows itself grants "ALL APPLICATION PACKAGES" access (Windows and Program Files), and the ACL grants it adds stay on the workspace folders after V-max exits. Hooks, the daemon, `eval` setup and `cloud` still expect a POSIX shell, so on Windows they need Git for Windows; WSL2 with bubblewrap remains the most tested setup.
 * Read-only tools (`Read`, `Grep`) run in-process rather than in the sandbox. They are constrained by the path policy instead.
 * MCP servers run unsandboxed with a scrubbed environment. Only configure servers you trust, and use `deny` rules for dangerous tools.
 

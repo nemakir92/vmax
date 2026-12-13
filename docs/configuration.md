@@ -14,7 +14,7 @@ Settings are JSON, merged in this order (later wins, except where noted):
 | `model`, `small_model` | `provider/model`; the small model handles compaction and `model: small` subagents (`"none"` disables it) |
 | `providers` | extra or overriding endpoints: `{kind: "anthropic"\|"openai", base_url, api_key_env, extra_headers}` |
 | `permissions` | `mode`, `allow`, `ask`, `deny` rules (e.g. `Bash(npm test:*)`, `Edit(src/**)`, `WebFetch(domain:docs.rs)`), `additional_directories` |
-| `sandbox` | `mode` (`auto`\|`required`\|`off`), `network`, `writable_paths` |
+| `sandbox` | `mode` (`auto`\|`required`\|`off`), `network`, `writable_paths`, `readable_paths` (Windows only: extra folders the AppContainer may read, such as toolchains; defaults cover `~/.cargo`, `~/.rustup`, `~/go`, `~/.dotnet`, `~/scoop`, `~/AppData/Local/Programs`, `~/AppData/Roaming/npm` and `~/.gitconfig`) |
 | `hooks` | lifecycle hooks: `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, `SubagentStop`, `PreCompact` |
 | `mcp_servers` | MCP servers (stdio `command`/`args`/`env`, or `url`/`headers`) |
 | `checks` | commands run after edits: `{name, command, paths, when: "before_finish"\|"after_edit", timeout_secs}` |

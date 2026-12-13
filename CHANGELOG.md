@@ -3,6 +3,21 @@
 All notable changes. Versions follow [semantic versioning](https://semver.org); before 1.0, minor
 versions may change behaviour.
 
+## Unreleased
+**Native Windows sandbox**
+- Shell commands, checks and language servers on Windows run inside an AppContainer, in a Job
+  Object. Each project gets its own container that can write only to the workspace and the
+  configured caches. It cannot read the user profile or credential folders, has no network
+  unless `sandbox.network` is on, and has no clipboard or desktop access. Its whole process tree
+  is killed when the command ends, times out or is interrupted. Bypass mode now works on
+  Windows, since a working sandbox exists there. See [docs/SECURITY.md](docs/SECURITY.md#os-sandbox-securitysandboxrs).
+- New setting `sandbox.readable_paths` (Windows only): extra folders the sandbox may read, such
+  as toolchains. Folders on `PATH` are readable automatically.
+- On Windows, commands run in Git for Windows' bash when it is installed, else `cmd.exe`
+  (`VMAX_SHELL` picks another), instead of a `/bin/sh` that does not exist there. The system
+  prompt tells the model which shell it has.
+- A `windows` CI job tests the sandbox on a real Windows machine.
+
 ## 0.15.0
 **More from `/usage`**
 - Any period: `/usage 30d`, `week`, `month`, `last-month`, `2026-11`, `yesterday`, `all`, with a
