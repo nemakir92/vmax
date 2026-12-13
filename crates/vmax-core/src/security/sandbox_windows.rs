@@ -889,8 +889,9 @@ mod tests {
     #[test]
     fn network_is_off_unless_enabled() {
         let ws = tempfile::tempdir().unwrap();
-        // PowerShell ships with Windows and can make a TCP connection without extra tools.
-        let ps = "powershell -NoProfile -Command \"try { (New-Object Net.Sockets.TcpClient).Connect('github.com', 443); exit 0 } catch { exit 3 }\"";
+        // PowerShell ships with Windows and can make a TCP connection without extra tools. It
+        // tries a few times and prints why a connection failed.
+        let ps = "powershell -NoProfile -Command \"$e = ''; foreach ($i in 1..5) { try { (New-Object Net.Sockets.TcpClient).Connect('github.com', 443); exit 0 } catch { $e = $_.Exception.Message; Start-Sleep -Seconds 2 } }; Write-Output ('network: ' + $e); exit 3\"";
         assert_eq!(run(&spec_in(ws.path(), ps, false, None)).unwrap(), 3);
         // With network on, the same connection works (CI runners have internet access).
         assert_eq!(run(&spec_in(ws.path(), ps, true, None)).unwrap(), 0);
