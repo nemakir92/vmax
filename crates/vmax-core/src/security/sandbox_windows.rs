@@ -140,8 +140,10 @@ pub fn run(spec: &WinSpec) -> Result<i32> {
         restricted.ptr(),
     ];
 
+    let user_buf = current_user()?;
+    let user = user_sid(&user_buf);
     for w in &spec.workspace {
-        grant(w, project.0, &[project.0], WRITE_MASK)
+        grant_both(w, user, project.0, WRITE_MASK)
             .and_then(|_| ensure_low_label(w))
             .with_context(|| {
                 format!("could not give the sandbox write access to {}", w.display())
@@ -150,7 +152,7 @@ pub fn run(spec: &WinSpec) -> Result<i32> {
     // Caches and toolchains: best effort. A cache may belong to another user, and folders such
     // as Program Files are readable already and need administrator rights to change.
     for w in &spec.writable {
-        let _ = grant(w, shared.0, &[shared.0], WRITE_MASK).and_then(|_| ensure_low_label(w));
+        let _ = grant_both(w, user, shared.0, WRITE_MASK).and_then(|_| ensure_low_label(w));
     }
     let mut read_reach = vec![project.0, shared.0];
     read_reach.extend(broad);
@@ -163,7 +165,7 @@ pub fn run(spec: &WinSpec) -> Result<i32> {
         .chain(&spec.writable)
         .chain(&spec.readable)
     {
-        grant_traverse(p, shared.0, &read_reach);
+        grant_traverse(p, user, shared.0, &read_reach);
     }
 
     // The command's environment: ours (already scrubbed by the parent), with a private temp
@@ -177,7 +179,7 @@ pub fn run(spec: &WinSpec) -> Result<i32> {
         .collect();
     if let Some(tmp) = temp_dir(&spec.profile) {
         if std::fs::create_dir_all(&tmp).is_ok()
-            && grant(&tmp, project.0, &[project.0], WRITE_MASK)
+            && grant_both(&tmp, user, project.0, WRITE_MASK)
                 .and_then(|_| ensure_low_label(&tmp))
                 .is_ok()
         {
@@ -267,6 +269,33 @@ fn token_info(token: HANDLE, class: i32) -> Result<Vec<usize>> {
         bail!("GetTokenInformation({class}) failed: {}", last_error());
     }
     Ok(buf)
+}
+
+/// The user this helper runs as: a TOKEN_USER buffer (see `user_sid`).
+fn current_user() -> Result<Vec<usize>> {
+    let mut own: HANDLE = null_mut();
+    // SAFETY: our own process token, closed by Handle.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut own) } == 0 {
+        bail!("OpenProcessToken failed: {}", last_error());
+    }
+    let own = Handle(own);
+    token_info(own.0, TokenUser)
+}
+
+fn user_sid(buf: &[usize]) -> PSID {
+    // SAFETY: `buf` came from GetTokenInformation(TokenUser), a TOKEN_USER at its start.
+    unsafe { (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid }
+}
+
+/// Gives the user, and then `who`, `mask` on `path`. Commands pass the access check twice: as
+/// the user and through a restricting SID. The user usually holds the folder through an
+/// inherited entry already; a folder made private to its owner (Python's `mkdtemp` on Windows)
+/// may grant only "OWNER RIGHTS" and Administrators, which an elevated user reaches only
+/// through the Administrators group the sandbox drops. It is the user's own folder, so naming
+/// them widens nothing for anyone else.
+fn grant_both(path: &Path, user: PSID, who: PSID, mask: u32) -> Result<()> {
+    grant(path, user, &[user], mask)?;
+    grant(path, who, &[who], mask)
 }
 
 /// The restricted, low-integrity primary token commands run with.
@@ -708,16 +737,18 @@ fn grant(path: &Path, who: PSID, reach: &[PSID], mask: u32) -> Result<()> {
 /// Lets `who` read the attributes of every folder above `path` (not inherited, and not the
 /// right to list or read them), so tools that check each folder on the way to the workspace
 /// (git does, and fails without it) work when it is under the user profile.
-fn grant_traverse(path: &Path, who: PSID, reach: &[PSID]) {
+fn grant_traverse(path: &Path, user: PSID, who: PSID, reach: &[PSID]) {
     const MASK: u32 = 0x80 /* FILE_READ_ATTRIBUTES */ | 0x0010_0000 /* SYNCHRONIZE */;
     for dir in path.ancestors().skip(1) {
         if dir.parent().is_none() {
             break; // the drive root is readable already
         }
         let w = wide(dir.as_os_str());
-        let Ok(dacl) = Dacl::read(&w) else { continue };
-        if dacl.allowed_any(reach) & MASK != MASK {
-            let _ = dacl.add(&w, who, MASK, GRANT_ACCESS, false);
+        for (sid, reach) in [(user, std::slice::from_ref(&user)), (who, reach)] {
+            let Ok(dacl) = Dacl::read(&w) else { break };
+            if dacl.allowed_any(reach) & MASK != MASK {
+                let _ = dacl.add(&w, sid, MASK, GRANT_ACCESS, false);
+            }
         }
     }
 }
