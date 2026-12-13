@@ -21,7 +21,7 @@ jobs:
         run: cd editors/vscode && npm ci --no-audit --no-fund && npm run compile && npm test
 
   windows:
-    # The AppContainer sandbox can only be tested on a real Windows machine.
+    # The Windows sandbox can only be tested on a real Windows machine.
     runs-on: windows-latest
     env:
       VMAX_NO_KEYCHAIN: "1"
@@ -29,8 +29,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Sandbox unit tests (real AppContainer)
-        run: cargo test -p vmax-core --lib security::sandbox -- --test-threads=1
+      - name: Sandbox unit tests (real Windows)
+        run: cargo test -p vmax-core --lib security::sandbox -- --test-threads=1 --nocapture
       - name: Sandbox end-to-end tests
         run: |
           cargo build -p vmax

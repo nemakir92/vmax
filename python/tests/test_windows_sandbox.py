@@ -1,4 +1,4 @@
-"""End-to-end tests of the Windows sandbox (AppContainer + Job Object), run by the `windows` CI job.
+"""End-to-end tests of the Windows sandbox (restricted low-integrity token + Job Object), run by the `windows` CI job.
 
 Run on Windows:  cargo build && python python/tests/test_windows_sandbox.py -v
 Skipped elsewhere.
@@ -48,7 +48,7 @@ class WindowsSandbox(unittest.TestCase):
     def test_doctor_reports_a_working_sandbox(self):
         p = subprocess.run([BIN, "doctor"], cwd=self.repo, env=self.env(), capture_output=True, text=True,
                            encoding="utf-8", stdin=subprocess.DEVNULL, timeout=300)
-        self.assertIn("AppContainer", p.stdout, p.stdout + p.stderr)
+        self.assertIn("RestrictedToken", p.stdout, p.stdout + p.stderr)
         self.assertIn("commands run inside the sandbox", p.stdout, p.stdout + p.stderr)
 
     def test_bypass_mode_runs_commands_confined_to_the_workspace(self):
@@ -58,14 +58,16 @@ class WindowsSandbox(unittest.TestCase):
         ev = self.run_vmax([
             # Commands run in PowerShell on Windows.
             [{"tool": "Bash", "input": {"command": "Set-Content inside.txt inside; $env:VMAX_SANDBOX; (Get-Location).Path; [Environment]::CurrentDirectory; (Resolve-Path inside.txt).Path"}}],
-            [{"tool": "Bash", "input": {"command": "Set-Content ..\\outside.txt escaped"}}],
-            [{"tool": "Bash", "input": {"command": "Get-Content ..\\home\\notes.txt"}}],
+            # Absolute paths: PowerShell may run from a drive rooted at the workspace, where
+            # `..` cannot climb above the root.
+            [{"tool": "Bash", "input": {"command": f"Set-Content '{os.path.join(self.tmp, 'outside.txt')}' escaped"}}],
+            [{"tool": "Bash", "input": {"command": f"Get-Content '{secret}'"}}],
             [{"tool": "Bash", "input": {"command": "git --version"}}],
             [{"text": "done"}]], "--permission-mode", "bypass")
         outs = self.bash_outputs(ev)
         self.assertEqual(len(outs), 4, ev)
         self.assertFalse(outs[0]["is_error"], outs[0])
-        self.assertIn("appcontainer", outs[0]["output"])
+        self.assertIn("restricted-token", outs[0]["output"])
         self.assertTrue(os.path.exists(os.path.join(self.repo, "inside.txt")), (self.repo, outs[0]["output"]))
         self.assertTrue(outs[1]["is_error"], outs[1])
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "outside.txt")))

@@ -837,7 +837,7 @@ pub async fn launch(
         _ if cli.dangerously_skip_sandbox => "off".to_string(),
         vmax_core::security::sandbox::SandboxKind::Bubblewrap => "bubblewrap".into(),
         vmax_core::security::sandbox::SandboxKind::Seatbelt => "seatbelt".into(),
-        vmax_core::security::sandbox::SandboxKind::AppContainer => "appcontainer".into(),
+        vmax_core::security::sandbox::SandboxKind::RestrictedToken => "restricted-token".into(),
         vmax_core::security::sandbox::SandboxKind::None => "unavailable".into(),
     };
     let has_instr =

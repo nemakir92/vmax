@@ -74,7 +74,13 @@ pub fn build(info: &PromptInfo) -> String {
         crate::security::sandbox::Shell::detect().describe(),
         chrono::Local::now().format("%Y-%m-%d"),
         info.model,
-        if info.sandboxed { "on (writes limited to the workspace; network may be blocked)" } else { "off" },
+        if !info.sandboxed {
+            "off"
+        } else if crate::security::sandbox::blocks_network(crate::security::sandbox::detect()) {
+            "on (writes limited to the workspace; network may be blocked)"
+        } else {
+            "on (writes limited to the workspace; network is not blocked)"
+        },
         git_info(info.cwd)
     ));
     if info.agent_prompt.is_none() {

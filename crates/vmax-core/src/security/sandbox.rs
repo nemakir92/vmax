@@ -3,9 +3,9 @@
 //! * Linux: bubblewrap (`bwrap`) — read-only root filesystem, writable workspace + caches,
 //!   credential directories hidden, private /tmp, optional network namespace isolation.
 //! * macOS: Seatbelt (`sandbox-exec`) with a generated profile of the same shape.
-//! * Windows: an AppContainer inside a Job Object. `wrap` returns a command line that starts
-//!   this same executable as a small helper (`vmax __sandbox-exec <spec>`), which sets up the
-//!   container and runs the shell in it (see `sandbox_windows`).
+//! * Windows: a restricted, low-integrity token inside a Job Object. `wrap` returns a command
+//!   line that starts this same executable as a small helper (`vmax __sandbox-exec <spec>`),
+//!   which sets it up and runs the shell (see `sandbox_windows`). It does not block network.
 //! * Elsewhere / unavailable: falls back to unsandboxed execution unless `sandbox.mode = required`.
 
 use anyhow::{bail, Result};
@@ -18,7 +18,7 @@ use crate::config::{expand_tilde, vmax_home, SandboxMode, SandboxSettings};
 pub enum SandboxKind {
     Bubblewrap,
     Seatbelt,
-    AppContainer,
+    RestrictedToken,
     None,
 }
 
@@ -26,6 +26,13 @@ pub enum SandboxKind {
 /// can run shell commands must hand control to [`helper_main`] when it sees it as the first
 /// argument (the CLI does this before anything else).
 pub const HELPER_ARG: &str = "__sandbox-exec";
+
+/// Whether this sandbox also cuts off the network (when `sandbox.network` is off). Windows'
+/// restricted-token sandbox cannot: that needs AppContainers or administrator-only firewall
+/// rules.
+pub fn blocks_network(kind: SandboxKind) -> bool {
+    matches!(kind, SandboxKind::Bubblewrap | SandboxKind::Seatbelt)
+}
 
 static AVAILABLE: OnceLock<SandboxKind> = OnceLock::new();
 
@@ -44,10 +51,10 @@ pub fn detect() -> SandboxKind {
         if cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").exists() {
             return SandboxKind::Seatbelt;
         }
-        // AppContainers exist on every supported Windows (10 and later); `self_test` catches a
-        // machine where setting one up fails.
+        // Restricted tokens work on every supported Windows; `self_test` catches a machine
+        // where setting one up fails.
         if cfg!(windows) && std::env::current_exe().is_ok() {
-            return SandboxKind::AppContainer;
+            return SandboxKind::RestrictedToken;
         }
         if cfg!(target_os = "linux") {
             if let Some(b) = which("bwrap") {
@@ -129,9 +136,8 @@ pub fn shell_quote(a: &str) -> String {
 }
 
 /// The shell that runs commands: bash where there is one, else `sh`. On Windows it is
-/// PowerShell (7 when installed, else the built-in Windows PowerShell). Git for Windows' bash
-/// cannot run there: its MSYS runtime needs global named objects that an AppContainer may not
-/// create. `VMAX_SHELL` picks another (`cmd.exe`, or a bash for unsandboxed use).
+/// PowerShell (7 when installed, else the built-in Windows PowerShell); `VMAX_SHELL` picks
+/// another (`cmd.exe`, or Git for Windows' bash).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Shell {
     Posix(PathBuf),
@@ -411,14 +417,7 @@ pub fn wrap(
             a.extend(plain);
             Ok((a, kind))
         }
-        SandboxKind::AppContainer => {
-            if shell.is_posix() {
-                bail!(
-                    "{} cannot run inside the Windows sandbox (its MSYS runtime needs global \
-                     objects an AppContainer may not create). Unset VMAX_SHELL to use PowerShell.",
-                    shell.path().display()
-                );
-            }
+        SandboxKind::RestrictedToken => {
             let spec =
                 WinSpec::build(command, &shell, cwd, roots, &writable, cfg, home.as_deref())?;
             let exe = std::env::current_exe()?;
@@ -444,7 +443,7 @@ pub fn wrap(
 /// on every OS, and carried to the helper as one base64 argument.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WinSpec {
-    /// AppContainer profile name: one per set of workspace roots, so a container granted access
+    /// The project's sandbox identity: one per set of workspace roots, so a sandbox granted access
     /// to one project cannot write to another.
     pub profile: String,
     /// The program to start and its full Windows command line (argv[0] included).
@@ -498,8 +497,7 @@ impl WinSpec {
             .filter(|p| p.exists())
             .map(|p| canon(p))
             .collect();
-        // Access granted to a folder reaches everything inside it, and Windows does not let a
-        // deny entry take it back from an AppContainer. So a folder that holds a credential
+        // Access granted to a folder reaches everything inside it. So a folder that holds a credential
         // folder (or is the home folder) can never be granted.
         if let Some(w) = workspace.iter().find(|w| is_hidden_or_holds_hidden(w)) {
             bail!(
@@ -627,7 +625,7 @@ pub fn helper_main(args: &[String]) -> i32 {
     #[cfg(not(windows))]
     {
         let _ = spec;
-        eprintln!("vmax sandbox: the AppContainer sandbox exists only on Windows");
+        eprintln!("vmax sandbox: this sandbox helper exists only on Windows");
         125
     }
 }
