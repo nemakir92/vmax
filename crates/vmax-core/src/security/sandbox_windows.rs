@@ -841,6 +841,55 @@ mod tests {
             let code = run(&spec_in(ws.path(), c, false, None)).unwrap();
             println!("NULPROBE {what}: exit {code}");
         }
+        // Who may open NUL at all: print the device's security descriptor.
+        unsafe {
+            use windows_sys::Win32::Security::Authorization::{
+                ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo,
+                SE_KERNEL_OBJECT,
+            };
+            use windows_sys::Win32::Storage::FileSystem::{
+                CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
+            };
+            let name = wide(OsStr::new(r"\\.\NUL"));
+            let h = CreateFileW(
+                name.as_ptr(),
+                READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                null(),
+                OPEN_EXISTING,
+                0,
+                null_mut(),
+            );
+            let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+            let err = GetSecurityInfo(
+                h,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION | 16,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut sd,
+            );
+            let mut sddl: PWSTR = null_mut();
+            if err == ERROR_SUCCESS
+                && ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                    sd,
+                    1,
+                    DACL_SECURITY_INFORMATION | 16,
+                    &mut sddl,
+                    null_mut(),
+                ) != 0
+            {
+                let len = (0..).take_while(|&i| *sddl.add(i) != 0).count();
+                println!(
+                    "NULPROBE sddl: {}",
+                    String::from_utf16_lossy(std::slice::from_raw_parts(sddl, len))
+                );
+            } else {
+                println!("NULPROBE sddl: error {err} {}", last_error());
+            }
+        }
         assert_eq!(
             run(&spec_in(ws.path(), "git --version", false, None)).unwrap(),
             0
