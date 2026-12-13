@@ -58,8 +58,10 @@ class WindowsSandbox(unittest.TestCase):
         ev = self.run_vmax([
             # Commands run in PowerShell on Windows.
             [{"tool": "Bash", "input": {"command": "Set-Content inside.txt inside; $env:VMAX_SANDBOX; (Get-Location).Path; [Environment]::CurrentDirectory; (Resolve-Path inside.txt).Path"}}],
-            [{"tool": "Bash", "input": {"command": "Set-Content ..\\outside.txt escaped"}}],
-            [{"tool": "Bash", "input": {"command": "Get-Content ..\\home\\notes.txt"}}],
+            # Absolute paths: PowerShell may run from a drive rooted at the workspace, where
+            # `..` cannot climb above the root.
+            [{"tool": "Bash", "input": {"command": f"Set-Content '{os.path.join(self.tmp, 'outside.txt')}' escaped"}}],
+            [{"tool": "Bash", "input": {"command": f"Get-Content '{secret}'"}}],
             [{"tool": "Bash", "input": {"command": "git --version"}}],
             [{"text": "done"}]], "--permission-mode", "bypass")
         outs = self.bash_outputs(ev)
