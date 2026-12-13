@@ -14,7 +14,9 @@ on:
 permissions:
   contents: read
 
-concurrency: { group: website-${{ github.ref }}, cancel-in-progress: true }
+concurrency:
+  group: website-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
