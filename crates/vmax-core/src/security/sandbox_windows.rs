@@ -157,6 +157,14 @@ pub fn run(spec: &WinSpec) -> Result<i32> {
     for r in &spec.readable {
         let _ = grant(r, shared.0, &read_reach, READ_MASK);
     }
+    for p in spec
+        .workspace
+        .iter()
+        .chain(&spec.writable)
+        .chain(&spec.readable)
+    {
+        grant_traverse(p, shared.0, &read_reach);
+    }
 
     // The command's environment: ours (already scrubbed by the parent), with a private temp
     // folder per project under LocalLow. Built explicitly rather than with set_var, which would
@@ -611,11 +619,18 @@ impl Dacl {
         sids.iter().fold(0, |a, s| a | self.entries_for(*s).0)
     }
 
-    fn add(&self, path: &[u16], sid: PSID, mask: u32, mode: ACCESS_MODE, dir: bool) -> Result<()> {
+    fn add(
+        &self,
+        path: &[u16],
+        sid: PSID,
+        mask: u32,
+        mode: ACCESS_MODE,
+        inherit: bool,
+    ) -> Result<()> {
         let ea = EXPLICIT_ACCESS_W {
             grfAccessPermissions: mask,
             grfAccessMode: mode,
-            grfInheritance: if dir {
+            grfInheritance: if inherit {
                 SUB_CONTAINERS_AND_OBJECTS_INHERIT
             } else {
                 NO_INHERITANCE
@@ -688,6 +703,23 @@ fn grant(path: &Path, who: PSID, reach: &[PSID], mask: u32) -> Result<()> {
         return Ok(());
     }
     dacl.add(&w, who, mask, GRANT_ACCESS, path.is_dir())
+}
+
+/// Lets `who` read the attributes of every folder above `path` (not inherited, and not the
+/// right to list or read them), so tools that check each folder on the way to the workspace
+/// (git does, and fails without it) work when it is under the user profile.
+fn grant_traverse(path: &Path, who: PSID, reach: &[PSID]) {
+    const MASK: u32 = 0x80 /* FILE_READ_ATTRIBUTES */ | 0x0010_0000 /* SYNCHRONIZE */;
+    for dir in path.ancestors().skip(1) {
+        if dir.parent().is_none() {
+            break; // the drive root is readable already
+        }
+        let w = wide(dir.as_os_str());
+        let Ok(dacl) = Dacl::read(&w) else { continue };
+        if dacl.allowed_any(reach) & MASK != MASK {
+            let _ = dacl.add(&w, who, MASK, GRANT_ACCESS, false);
+        }
+    }
 }
 
 /// A Job Object that kills its processes when closed and blocks UI access.
@@ -1151,7 +1183,7 @@ mod tests {
         assert_eq!(std::env::var_os("TEMP"), before);
         let t = std::fs::read_to_string(ws.path().join("temp.txt")).unwrap();
         assert!(
-            t.contains("Packages") && t.trim_end().ends_with("Temp"),
+            t.contains("vmax-sandbox") && t.trim_end().ends_with("Temp"),
             "{t}"
         );
     }
@@ -1170,5 +1202,13 @@ mod tests {
         let code = run(&spec_in(ws.path(), &c, false, None)).unwrap();
         let _ = std::fs::remove_file(&probe);
         assert_ne!(code, 0, "the container read a file in the user profile");
+        // The workspace is under the profile, so its folders may be traversed, never listed.
+        let c = format!("dir /b \"{}\" > list.txt", profile.display());
+        assert_ne!(run(&spec_in(ws.path(), &c, false, None)).unwrap(), 0);
+        let listed = std::fs::read_to_string(ws.path().join("list.txt")).unwrap_or_default();
+        assert!(
+            !listed.contains("AppData"),
+            "the profile was listed: {listed}"
+        );
     }
 }
