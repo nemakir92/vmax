@@ -827,6 +827,26 @@ mod tests {
             .find(|p| p.is_file())
     }
 
+    /// Git opens the NUL device (`/dev/null`) every time it starts.
+    #[test]
+    fn nul_device_and_git_work() {
+        let ws = tempfile::tempdir().unwrap();
+        for (what, c) in [
+            ("cmd: echo > nul", "echo x> nul"),
+            ("cmd: type nul", "type nul"),
+            ("ps: open \\\\.\\NUL rw", "powershell -NoProfile -Command \"[IO.File]::Open('\\\\.\\NUL','Open','ReadWrite').Close()\""),
+            ("ps: open NUL rw", "powershell -NoProfile -Command \"[IO.File]::Open('NUL','Open','ReadWrite').Close()\""),
+            ("git --version", "git --version"),
+        ] {
+            let code = run(&spec_in(ws.path(), c, false, None)).unwrap();
+            println!("NULPROBE {what}: exit {code}");
+        }
+        assert_eq!(
+            run(&spec_in(ws.path(), "git --version", false, None)).unwrap(),
+            0
+        );
+    }
+
     #[test]
     fn workspace_is_writable() {
         let ws = tempfile::tempdir().unwrap();

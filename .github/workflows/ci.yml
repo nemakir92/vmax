@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Sandbox unit tests (real AppContainer)
-        run: cargo test -p vmax-core --lib security::sandbox -- --test-threads=1
+        run: cargo test -p vmax-core --lib security::sandbox -- --test-threads=1 --nocapture
       - name: Sandbox end-to-end tests
         run: |
           cargo build -p vmax
