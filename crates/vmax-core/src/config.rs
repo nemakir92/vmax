@@ -84,8 +84,8 @@ pub struct SandboxSettings {
     /// Extra writable paths inside the sandbox (build caches etc.). `~` is expanded.
     #[serde(default = "default_writable")]
     pub writable_paths: Vec<String>,
-    /// Extra paths sandboxed commands may read. Only used on Windows, where the AppContainer
-    /// sandbox cannot read the user profile unless granted (Linux and macOS sandboxes keep the
+    /// Extra paths sandboxed commands may read. Only used on Windows, where the sandbox cannot
+    /// read the user profile unless granted (Linux and macOS sandboxes keep the
     /// whole filesystem readable apart from credential folders). `~` is expanded.
     #[serde(default = "default_readable")]
     pub readable_paths: Vec<String>,

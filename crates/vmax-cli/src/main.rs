@@ -552,10 +552,15 @@ async fn doctor(cwd: &std::path::Path) -> Result<()> {
     println!("vmax home:       {}", config::vmax_home().display());
     println!("model:          {}", s.model);
     println!(
-        "sandbox:        {:?} (mode {:?}, network {})",
+        "sandbox:        {:?} (mode {:?}, network {}{})",
         sandbox::detect(),
         s.sandbox.mode,
-        s.sandbox.network
+        s.sandbox.network,
+        if !s.sandbox.network && !sandbox::blocks_network(sandbox::detect()) {
+            ", but this sandbox cannot block it"
+        } else {
+            ""
+        }
     );
     if let Some(p) = &s.managed {
         println!(

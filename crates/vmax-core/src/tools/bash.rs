@@ -12,6 +12,7 @@ use crate::security::sandbox::{self, SandboxKind};
 use crate::security::secrets::scrubbed_env;
 
 static WARNED: AtomicBool = AtomicBool::new(false);
+static NET_WARNED: AtomicBool = AtomicBool::new(false);
 
 pub struct BashTool;
 
@@ -62,6 +63,13 @@ impl Tool for BashTool {
             Ok(x) => x,
             Err(e) => return ToolOutput::err(e.to_string()),
         };
+        if kind != SandboxKind::None
+            && !sandbox::blocks_network(kind)
+            && !ctx.settings.sandbox.network
+            && !NET_WARNED.swap(true, Ordering::SeqCst)
+        {
+            ctx.notice("The Windows sandbox confines files but cannot block network access; network commands still need your approval unless a rule allows them.");
+        }
         if kind == SandboxKind::None && !ctx.no_sandbox && !WARNED.swap(true, Ordering::SeqCst) {
             ctx.notice("No OS sandbox available (install bubblewrap on Linux); shell commands run unsandboxed, guarded by permissions only.");
         }

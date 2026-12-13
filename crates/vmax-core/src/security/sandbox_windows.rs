@@ -1,34 +1,39 @@
-//! The Windows sandbox: runs one shell command inside an AppContainer, inside a Job Object.
+//! The Windows sandbox: runs one shell command with a restricted, low-integrity token, inside a
+//! Job Object.
 //!
 //! This code runs in the helper process (`vmax __sandbox-exec <spec>`), never in the agent's
 //! own process. For each command it:
 //!
-//! 1. Opens the AppContainer profile for this set of workspace roots, creating it the first
-//!    time. Every project gets its own container identity (SID), so access granted to one
-//!    project's folder never carries over to another.
-//! 2. Refuses to go on if the workspace, a cache or a toolchain folder is (or holds) a
-//!    credential folder or V-max's home. Access granted to a folder reaches everything inside
-//!    it, and Windows does not let a deny entry take that back from an AppContainer (checked on
-//!    a real machine), so such a folder must never be granted at all.
-//! 3. Makes sure this project's container may write to the workspace roots, and that every
-//!    V-max container (through the shared `vmaxSandboxShared` capability) may write to the
-//!    caches and read the configured toolchain folders and the folders on `PATH`. Each grant is
-//!    an entry in the folder's ACL, added once and kept, since rewriting the ACL of a large
-//!    tree on every command would be slow.
-//! 4. Starts the shell suspended in the AppContainer. The network capabilities are granted
-//!    only when `sandbox.network` is on, so by default the command has no network.
-//! 5. Puts it in a Job Object that kills the whole process tree when the helper exits (or is
-//!    killed on a timeout or interrupt), and denies clipboard, desktop and other UI access.
-//! 6. Waits, and returns the command's exit code.
+//! 1. Refuses to go on if the workspace, a cache or a toolchain folder is (or holds) a
+//!    credential folder or V-max's home: access granted to a folder reaches everything in it.
+//! 2. Makes sure the project's own SID (`vmax.sandbox.<hash>`, one per set of workspace roots)
+//!    may write to the workspace, and that the SID every V-max sandbox shares
+//!    (`vmaxSandboxShared`) may write to the caches and read the toolchain folders and the
+//!    folders on `PATH`. Each grant is an entry in the folder's ACL, added once and kept.
+//!    Writable folders are also given a *low* integrity label, once.
+//! 3. Makes a restricted copy of the user's token:
+//!    * **Restricting SIDs** Everyone, Users, Authenticated Users, Restricted, the logon
+//!      session, the project SID and the shared SID. Every access must be allowed both to the
+//!      user *and* to one of these, so the user profile (granted to the user alone) and other
+//!      projects are out of reach, while Windows, Program Files and devices such as NUL (which
+//!      allow Everyone or Users) still work. AppContainers were tried first and cannot open NUL
+//!      at all, so git and most build tools could not run in them.
+//!    * **Low integrity**: it cannot write anything that is not labelled low (the workspace,
+//!      the caches and its own temp folder), whatever the ACLs say, nor touch the user's other
+//!      processes.
+//!    * No privileges (bar change-notify) and the Administrators group made deny-only.
+//! 4. Starts the shell suspended with that token, in a Job Object that kills the whole process
+//!    tree when the helper exits (or is killed on a timeout or interrupt) and denies clipboard,
+//!    desktop and other UI access.
+//! 5. Waits, and returns the command's exit code.
 //!
-//! An AppContainer can read only what is granted to it or to "ALL APPLICATION PACKAGES"
-//! (Windows and Program Files, by default). The user profile and every other user's files are
-//! out of reach, and it cannot write anywhere it was not granted.
+//! What it does **not** do: block the network. Windows only offers that to AppContainers or
+//! through firewall rules, which need administrator rights.
 
 use anyhow::{bail, Context, Result};
 use std::ffi::OsStr;
 use std::mem::{size_of, zeroed};
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
@@ -38,25 +43,26 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE, WAIT_FAILED,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW,
-    ACCESS_MODE, EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT,
-    TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
-};
-use windows_sys::Win32::Security::Isolation::{
-    CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName, GetAppContainerFolderPath,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SetEntriesInAclW,
+    SetNamedSecurityInfoW, ACCESS_MODE, EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE,
+    SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
-    CreateWellKnownSid, DeriveCapabilitySidsFromName, EqualSid, FreeSid, GetAce,
-    WinBuiltinAnyPackageSid, WinCapabilityInternetClientServerSid, WinCapabilityInternetClientSid,
-    WinCapabilityPrivateNetworkClientServerSid, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION,
-    NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SECURITY_MAX_SID_SIZE,
-    SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT, WELL_KNOWN_SID_TYPE,
+    CreateRestrictedToken, CreateWellKnownSid, DeriveCapabilitySidsFromName, EqualSid, GetAce,
+    GetLengthSid, GetSecurityDescriptorDacl, GetSecurityDescriptorSacl, GetTokenInformation,
+    SetTokenInformation, TokenDefaultDacl, TokenGroups, TokenIntegrityLevel, TokenUser,
+    WinAuthenticatedUserSid, WinBuiltinAdministratorsSid, WinBuiltinUsersSid, WinLowLabelSid,
+    WinRestrictedCodeSid, WinWorldSid, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION,
+    DISABLE_MAX_PRIVILEGE, LABEL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_GROUPS,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ALL_ACCESS, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
     FILE_GENERIC_WRITE,
 };
-use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
@@ -70,32 +76,29 @@ use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, ResumeThread, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+    CreateProcessAsUserW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
+    InitializeProcThreadAttributeList, OpenProcessToken, ResumeThread, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
     EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
 use super::sandbox::WinSpec;
 
-/// SE_GROUP_ENABLED: a capability SID that is in effect.
-const SE_GROUP_ENABLED: u32 = 4;
+/// Group attributes (winnt.h): the logon-session SID, and an integrity label.
+const SE_GROUP_LOGON_ID: u32 = 0xC000_0000;
+const SE_GROUP_INTEGRITY: u32 = 0x20;
 
 /// ACE types and flags we read (winnt.h).
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 const INHERIT_ONLY_ACE: u8 = 0x08;
 
-/// The capability every V-max container holds. Toolchain folders (read) and caches (write) are
-/// granted to it, so that happens once per machine rather than once per project.
+/// The SID every V-max sandbox holds. Toolchain folders (read) and caches (write) are granted
+/// to it, so that happens once per machine rather than once per project.
 const SHARED_CAPABILITY: &str = "vmaxSandboxShared";
 
-/// HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS).
-const HR_ALREADY_EXISTS: i32 = 0x800700B7_u32 as i32;
-
-/// What the container may do in a writable folder. Not WRITE_DAC or WRITE_OWNER: the command
+/// What the sandbox may do in a writable folder. Not WRITE_DAC or WRITE_OWNER: the command
 /// must not be able to change who else can reach the files.
 const WRITE_MASK: u32 =
     FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE | FILE_DELETE_CHILD;
@@ -103,8 +106,8 @@ const READ_MASK: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
 
 /// Run the spec's command in the sandbox and return its exit code.
 pub fn run(spec: &WinSpec) -> Result<i32> {
-    // Windows does not let a deny entry take access back from an AppContainer, so nothing that
-    // holds a credential folder may ever be granted (the spec builder refuses this too).
+    // Nothing that holds a credential folder may ever be granted (the spec builder refuses this
+    // too): a grant on a folder reaches everything inside it.
     for p in spec
         .workspace
         .iter()
@@ -123,57 +126,74 @@ pub fn run(spec: &WinSpec) -> Result<i32> {
             );
         }
     }
-    let sid = ContainerSid::open(&spec.profile)?;
+    let project = CapabilitySid::derive(&spec.profile)?;
     let shared = CapabilitySid::derive(SHARED_CAPABILITY)?;
-    let any_package = WellKnownSid::new(WinBuiltinAnyPackageSid)?;
-    let reach = [sid.0, shared.0, any_package.ptr()];
+    let everyone = WellKnownSid::new(WinWorldSid)?;
+    let users = WellKnownSid::new(WinBuiltinUsersSid)?;
+    let authenticated = WellKnownSid::new(WinAuthenticatedUserSid)?;
+    let restricted = WellKnownSid::new(WinRestrictedCodeSid)?;
+    let broad = [
+        everyone.ptr(),
+        users.ptr(),
+        authenticated.ptr(),
+        restricted.ptr(),
+    ];
 
     for w in &spec.workspace {
-        grant(w, sid.0, &reach, WRITE_MASK).with_context(|| {
-            format!("could not give the sandbox write access to {}", w.display())
-        })?;
+        grant(w, project.0, &[project.0], WRITE_MASK)
+            .and_then(|_| ensure_low_label(w))
+            .with_context(|| {
+                format!("could not give the sandbox write access to {}", w.display())
+            })?;
     }
     // Caches and toolchains: best effort. A cache may belong to another user, and folders such
-    // as Program Files are usually readable already and need administrator rights to change.
+    // as Program Files are readable already and need administrator rights to change.
     for w in &spec.writable {
-        let _ = grant(w, shared.0, &reach, WRITE_MASK);
+        let _ = grant(w, shared.0, &[shared.0], WRITE_MASK).and_then(|_| ensure_low_label(w));
     }
+    let mut read_reach = vec![project.0, shared.0];
+    read_reach.extend(broad);
     for r in &spec.readable {
-        let _ = grant(r, shared.0, &reach, READ_MASK);
+        let _ = grant(r, shared.0, &read_reach, READ_MASK);
     }
+
     // The command's environment: ours (already scrubbed by the parent), with a private temp
-    // folder, the container's own folder under %LOCALAPPDATA%\Packages. Built explicitly rather
-    // than with set_var, which would also change this process.
+    // folder per project under LocalLow. Built explicitly rather than with set_var, which would
+    // also change this process.
     let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
         .filter(|(k, _)| {
             let k = k.to_string_lossy().to_ascii_uppercase();
             k != "TEMP" && k != "TMP" && k != "VMAX_SANDBOX"
         })
         .collect();
-    if let Some(dir) = sid.folder() {
-        let tmp = dir.join("Temp");
-        let _ = std::fs::create_dir_all(&tmp);
-        env.push(("TEMP".into(), tmp.clone().into()));
-        env.push(("TMP".into(), tmp.into()));
-    }
-    env.push(("VMAX_SANDBOX".into(), "appcontainer".into()));
-
-    let mut net: Vec<WellKnownSid> = vec![];
-    if spec.network {
-        for t in [
-            WinCapabilityInternetClientSid,
-            WinCapabilityInternetClientServerSid,
-            WinCapabilityPrivateNetworkClientServerSid,
-        ] {
-            net.push(WellKnownSid::new(t)?);
+    if let Some(tmp) = temp_dir(&spec.profile) {
+        if std::fs::create_dir_all(&tmp).is_ok()
+            && grant(&tmp, project.0, &[project.0], WRITE_MASK)
+                .and_then(|_| ensure_low_label(&tmp))
+                .is_ok()
+        {
+            env.push(("TEMP".into(), tmp.clone().into()));
+            env.push(("TMP".into(), tmp.into()));
         }
     }
-    let mut caps: Vec<PSID> = vec![shared.0];
-    caps.extend(net.iter().map(|n| n.ptr()));
+    env.push(("VMAX_SANDBOX".into(), "restricted-token".into()));
+
+    let mut restricting = vec![project.0, shared.0];
+    restricting.extend(broad);
+    let token = sandbox_token(&restricting, project.0)?;
     let job = Job::new()?;
-    let code = spawn_and_wait(spec, sid.0, &caps, &env_block(env), &job)?;
+    let code = spawn_and_wait(spec, token.0, &env_block(env), &job)?;
     drop(job); // kills anything the command left running
     Ok(code)
+}
+
+/// `%USERPROFILE%\AppData\LocalLow\vmax-sandbox\<profile>\Temp`. LocalLow is the per-user folder
+/// meant for low-integrity processes.
+fn temp_dir(profile: &str) -> Option<PathBuf> {
+    let base = std::env::var_os("USERPROFILE")
+        .map(|h| PathBuf::from(h).join("AppData").join("LocalLow"))
+        .filter(|p| p.is_dir())?;
+    Some(base.join("vmax-sandbox").join(profile).join("Temp"))
 }
 
 fn wide(s: &OsStr) -> Vec<u16> {
@@ -193,70 +213,261 @@ fn last_error() -> std::io::Error {
     std::io::Error::last_os_error()
 }
 
-/// The AppContainer's SID, freed with `FreeSid`.
-struct ContainerSid(PSID);
+/// A wide string the system allocated with LocalAlloc, as a Rust string.
+///
+/// # Safety
+/// `p` must be NUL-terminated; it is freed.
+unsafe fn take_local_wstr(p: PWSTR) -> String {
+    let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+    let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+    LocalFree(p as _);
+    s
+}
 
-impl ContainerSid {
-    fn open(name: &str) -> Result<Self> {
-        let n = wide(OsStr::new(name));
-        let display = wide(OsStr::new("V-max sandbox"));
-        let mut sid: PSID = null_mut();
-        // SAFETY: all strings are NUL-terminated and outlive the call; `sid` receives a SID
-        // the API allocates and that we free in `Drop`.
-        let hr = unsafe {
-            CreateAppContainerProfile(
-                n.as_ptr(),
-                display.as_ptr(),
-                display.as_ptr(),
-                null(),
-                0,
-                &mut sid,
-            )
-        };
-        if hr == HR_ALREADY_EXISTS {
-            // SAFETY: as above.
-            let hr = unsafe { DeriveAppContainerSidFromAppContainerName(n.as_ptr(), &mut sid) };
-            if hr < 0 {
-                bail!("could not open the AppContainer profile {name} (0x{hr:08x})");
-            }
-        } else if hr < 0 {
-            bail!("could not create the AppContainer profile {name} (0x{hr:08x})");
+fn sid_string(sid: PSID) -> Result<String> {
+    let mut s: PWSTR = null_mut();
+    // SAFETY: `sid` is valid; the string is freed by take_local_wstr.
+    unsafe {
+        if ConvertSidToStringSidW(sid, &mut s) == 0 {
+            bail!("ConvertSidToStringSid failed: {}", last_error());
         }
-        Ok(Self(sid))
-    }
-
-    /// `%LOCALAPPDATA%\Packages\<profile>\AC`, the only folder the container owns.
-    fn folder(&self) -> Option<PathBuf> {
-        let mut s: PWSTR = null_mut();
-        // SAFETY: `self.0` is a valid SID; the string is freed with LocalFree.
-        if unsafe { ConvertSidToStringSidW(self.0, &mut s) } == 0 {
-            return None;
-        }
-        let mut path: PWSTR = null_mut();
-        // SAFETY: `s` is a NUL-terminated SID string; `path` is freed with CoTaskMemFree.
-        let hr = unsafe { GetAppContainerFolderPath(s, &mut path) };
-        unsafe { LocalFree(s as _) };
-        if hr < 0 || path.is_null() {
-            return None;
-        }
-        // SAFETY: `path` is a NUL-terminated wide string owned by us until freed.
-        let out = unsafe {
-            let len = (0..).take_while(|&i| *path.add(i) != 0).count();
-            let os = std::ffi::OsString::from_wide(std::slice::from_raw_parts(path, len));
-            CoTaskMemFree(path as _);
-            PathBuf::from(os)
-        };
-        Some(out)
+        Ok(take_local_wstr(s))
     }
 }
 
-impl Drop for ContainerSid {
+/// An owned kernel handle.
+struct Handle(HANDLE);
+
+impl Drop for Handle {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: allocated by CreateAppContainerProfile / DeriveAppContainerSid…
-            unsafe { FreeSid(self.0) };
+            // SAFETY: we own it.
+            unsafe { CloseHandle(self.0) };
         }
     }
+}
+
+/// Token information in a buffer we own (pointer-aligned).
+fn token_info(token: HANDLE, class: i32) -> Result<Vec<usize>> {
+    let mut len = 0u32;
+    // SAFETY: the first call only reports the size.
+    unsafe { GetTokenInformation(token, class, null_mut(), 0, &mut len) };
+    let mut buf = vec![0usize; (len as usize).div_ceil(size_of::<usize>()).max(1)];
+    // SAFETY: `buf` holds at least `len` bytes.
+    if unsafe { GetTokenInformation(token, class, buf.as_mut_ptr() as _, len, &mut len) } == 0 {
+        bail!("GetTokenInformation({class}) failed: {}", last_error());
+    }
+    Ok(buf)
+}
+
+/// The restricted, low-integrity primary token commands run with.
+fn sandbox_token(restricting: &[PSID], project: PSID) -> Result<Handle> {
+    let mut own: HANDLE = null_mut();
+    // SAFETY: our own process token, closed by Handle.
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT,
+            &mut own,
+        )
+    } == 0
+    {
+        bail!("OpenProcessToken failed: {}", last_error());
+    }
+    let own = Handle(own);
+
+    let user_buf = token_info(own.0, TokenUser)?;
+    // SAFETY: GetTokenInformation(TokenUser) fills a TOKEN_USER at the start of the buffer.
+    let user = unsafe { (*(user_buf.as_ptr() as *const TOKEN_USER)).User.Sid };
+    let groups_buf = token_info(own.0, TokenGroups)?;
+    // SAFETY: as above, a TOKEN_GROUPS followed by its array.
+    let logon: Option<PSID> = unsafe {
+        let g = &*(groups_buf.as_ptr() as *const TOKEN_GROUPS);
+        std::slice::from_raw_parts(g.Groups.as_ptr(), g.GroupCount as usize)
+            .iter()
+            .find(|a| a.Attributes & SE_GROUP_LOGON_ID == SE_GROUP_LOGON_ID)
+            .map(|a| a.Sid)
+    };
+
+    let mut restrict: Vec<SID_AND_ATTRIBUTES> = restricting
+        .iter()
+        .chain(logon.iter())
+        .map(|s| SID_AND_ATTRIBUTES {
+            Sid: *s,
+            Attributes: 0,
+        })
+        .collect();
+    let admins = WellKnownSid::new(WinBuiltinAdministratorsSid)?;
+    let mut disable = [SID_AND_ATTRIBUTES {
+        Sid: admins.ptr(),
+        Attributes: 0,
+    }];
+    let mut rt: HANDLE = null_mut();
+    // SAFETY: all arrays live for the call; `rt` receives a new token we own.
+    if unsafe {
+        CreateRestrictedToken(
+            own.0,
+            DISABLE_MAX_PRIVILEGE,
+            disable.len() as u32,
+            disable.as_mut_ptr(),
+            0,
+            null(),
+            restrict.len() as u32,
+            restrict.as_mut_ptr(),
+            &mut rt,
+        )
+    } == 0
+    {
+        bail!("CreateRestrictedToken failed: {}", last_error());
+    }
+    let rt = Handle(rt);
+
+    // Low integrity.
+    let low = WellKnownSid::new(WinLowLabelSid)?;
+    let label = TOKEN_MANDATORY_LABEL {
+        Label: SID_AND_ATTRIBUTES {
+            Sid: low.ptr(),
+            Attributes: SE_GROUP_INTEGRITY,
+        },
+    };
+    // SAFETY: the struct points at `low`, alive for the call.
+    if unsafe {
+        SetTokenInformation(
+            rt.0,
+            TokenIntegrityLevel,
+            &label as *const _ as _,
+            size_of::<TOKEN_MANDATORY_LABEL>() as u32 + GetLengthSid(low.ptr()),
+        )
+    } == 0
+    {
+        bail!("could not lower the token's integrity: {}", last_error());
+    }
+
+    // The default DACL for objects the command creates without one (its own process, threads,
+    // pipes): it must be able to reach them through its restricting SIDs too.
+    let sddl = format!(
+        "D:(A;;GA;;;SY)(A;;GA;;;RC)(A;;GA;;;{})(A;;GA;;;{})",
+        sid_string(user)?,
+        sid_string(project)?
+    );
+    let sd = SecurityDescriptor::from_sddl(&sddl)?;
+    let mut present = 0i32;
+    let mut defaulted = 0i32;
+    let mut dacl: *mut ACL = null_mut();
+    // SAFETY: `sd` is a valid descriptor; `dacl` points into it.
+    unsafe { GetSecurityDescriptorDacl(sd.0, &mut present, &mut dacl, &mut defaulted) };
+    let dd = TOKEN_DEFAULT_DACL { DefaultDacl: dacl };
+    // SAFETY: `dd` points into `sd`, alive for the call.
+    if unsafe {
+        SetTokenInformation(
+            rt.0,
+            TokenDefaultDacl,
+            &dd as *const _ as _,
+            size_of::<TOKEN_DEFAULT_DACL>() as u32,
+        )
+    } == 0
+    {
+        bail!("could not set the token's default DACL: {}", last_error());
+    }
+    Ok(rt)
+}
+
+/// A security descriptor made from SDDL, freed with LocalFree.
+struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
+
+impl SecurityDescriptor {
+    fn from_sddl(sddl: &str) -> Result<Self> {
+        let w = wide(OsStr::new(sddl));
+        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: `w` is NUL-terminated; `sd` is allocated by the API.
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(w.as_ptr(), 1, &mut sd, null_mut())
+        } == 0
+        {
+            bail!("bad security descriptor {sddl}: {}", last_error());
+        }
+        Ok(Self(sd))
+    }
+}
+
+impl Drop for SecurityDescriptor {
+    fn drop(&mut self) {
+        // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+        unsafe { LocalFree(self.0 as _) };
+    }
+}
+
+/// Give `path` (and, for a folder, everything below it) a low integrity label, so a
+/// low-integrity command may write there, unless it already has one.
+fn ensure_low_label(path: &Path) -> Result<()> {
+    let w = wide(path.as_os_str());
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `w` is NUL-terminated; `sd` is freed below.
+    let err = unsafe {
+        GetNamedSecurityInfoW(
+            w.as_ptr(),
+            SE_FILE_OBJECT,
+            LABEL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
+        )
+    };
+    if err == ERROR_SUCCESS {
+        let mut s: PWSTR = null_mut();
+        // SAFETY: `sd` is valid; `s` is freed by take_local_wstr.
+        let current = unsafe {
+            let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                1,
+                LABEL_SECURITY_INFORMATION,
+                &mut s,
+                null_mut(),
+            );
+            LocalFree(sd as _);
+            if ok != 0 {
+                take_local_wstr(s)
+            } else {
+                String::new()
+            }
+        };
+        if current.contains(";NW;;;LW)") {
+            return Ok(());
+        }
+    }
+    let dir = path.is_dir();
+    let label = SecurityDescriptor::from_sddl(if dir {
+        "S:(ML;OICI;NW;;;LW)"
+    } else {
+        "S:(ML;;NW;;;LW)"
+    })?;
+    let mut present = 0i32;
+    let mut defaulted = 0i32;
+    let mut sacl: *mut ACL = null_mut();
+    // SAFETY: `label.0` is valid; `sacl` points into it.
+    unsafe { GetSecurityDescriptorSacl(label.0, &mut present, &mut sacl, &mut defaulted) };
+    // SAFETY: `w` is NUL-terminated; `sacl` is valid for the call.
+    let err = unsafe {
+        SetNamedSecurityInfoW(
+            w.as_ptr() as PCWSTR,
+            SE_FILE_OBJECT,
+            LABEL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            null(),
+            sacl,
+        )
+    };
+    if err != ERROR_SUCCESS {
+        bail!(
+            "could not label {} for the sandbox: {}",
+            path.display(),
+            std::io::Error::from_raw_os_error(err as i32)
+        );
+    }
+    Ok(())
 }
 
 /// A well-known SID in a buffer we own.
@@ -277,7 +488,8 @@ impl WellKnownSid {
     }
 }
 
-/// A custom capability's SID (from `DeriveCapabilitySidsFromName`), freed with LocalFree.
+/// A SID derived from a name (`DeriveCapabilitySidsFromName`), freed with LocalFree. Used for
+/// the per-project and shared sandbox identities.
 struct CapabilitySid(PSID);
 
 impl CapabilitySid {
@@ -296,7 +508,7 @@ impl CapabilitySid {
                 &mut nsids,
             ) == 0
             {
-                bail!("could not derive the {name} capability: {}", last_error());
+                bail!("could not derive the {name} SID: {}", last_error());
             }
             for i in 0..ngroups as usize {
                 LocalFree(*groups.add(i) as _);
@@ -308,7 +520,7 @@ impl CapabilitySid {
             }
             LocalFree(sids as _);
             if keep.is_null() {
-                bail!("no SID for the {name} capability");
+                bail!("no SID for {name}");
             }
             Ok(Self(keep))
         }
@@ -363,8 +575,8 @@ impl Dacl {
 
     /// What this object's own entries (explicit or inherited) say about `sid`: the rights they
     /// allow it, and whether one denies it anything. Read directly from the entries:
-    /// `GetEffectiveRightsFromAcl` tries to expand group memberships and fails for AppContainer
-    /// and capability SIDs. A NULL DACL allows everything.
+    /// `GetEffectiveRightsFromAcl` tries to expand group memberships and fails for capability
+    /// SIDs. A NULL DACL allows everything.
     fn entries_for(&self, sid: PSID) -> (u32, bool) {
         if self.acl.is_null() {
             return (u32::MAX, false);
@@ -473,8 +685,7 @@ impl Drop for Dacl {
 }
 
 /// Give `who` `mask` on `path` (and, for a folder, everything below it), unless one of the
-/// SIDs in `reach` (the container, the shared capability, ALL APPLICATION PACKAGES) already has
-/// it there.
+/// SIDs in `reach` already has it there.
 fn grant(path: &Path, who: PSID, reach: &[PSID], mask: u32) -> Result<()> {
     let w = wide(path.as_os_str());
     let dacl = Dacl::read(&w)?;
@@ -615,25 +826,7 @@ fn env_block(mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)>) -> Vec<u16
     b
 }
 
-fn spawn_and_wait(spec: &WinSpec, sid: PSID, caps: &[PSID], env: &[u16], job: &Job) -> Result<i32> {
-    let mut cap_attrs: Vec<SID_AND_ATTRIBUTES> = caps
-        .iter()
-        .map(|c| SID_AND_ATTRIBUTES {
-            Sid: *c,
-            Attributes: SE_GROUP_ENABLED,
-        })
-        .collect();
-    let sec = SECURITY_CAPABILITIES {
-        AppContainerSid: sid,
-        Capabilities: if cap_attrs.is_empty() {
-            null_mut()
-        } else {
-            cap_attrs.as_mut_ptr()
-        },
-        CapabilityCount: cap_attrs.len() as u32,
-        Reserved: 0,
-    };
-
+fn spawn_and_wait(spec: &WinSpec, token: HANDLE, env: &[u16], job: &Job) -> Result<i32> {
     // Pass our own stdin/stdout/stderr (pipes from the parent) through, and nothing else.
     let mut handles: Vec<HANDLE> = vec![];
     let mut std_h = [null_mut(); 3];
@@ -655,15 +848,9 @@ fn spawn_and_wait(spec: &WinSpec, sid: PSID, caps: &[PSID], env: &[u16], job: &J
         }
     }
 
-    let mut attrs = AttrList::new(2)?;
-    // SAFETY: `sec`, the capability SIDs it points to and `handles` all live until after
-    // CreateProcessW below.
+    let mut attrs = AttrList::new(1)?;
+    // SAFETY: `handles` lives until after CreateProcessAsUserW below.
     unsafe {
-        attrs.set(
-            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-            &sec as *const _ as _,
-            size_of::<SECURITY_CAPABILITIES>(),
-        )?;
         if !handles.is_empty() {
             attrs.set(
                 PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
@@ -688,9 +875,11 @@ fn spawn_and_wait(spec: &WinSpec, sid: PSID, caps: &[PSID], env: &[u16], job: &J
     // SAFETY: zeroed is a valid PROCESS_INFORMATION to be filled in.
     let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
     // SAFETY: every pointer is valid and NUL-terminated where required; `cmdline` is mutable
-    // as CreateProcessW requires; the attribute list was initialised above.
+    // as CreateProcessAsUserW requires; the attribute list was initialised above. The token is
+    // a restricted copy of our own, which needs no special privilege to use.
     let ok = unsafe {
-        CreateProcessW(
+        CreateProcessAsUserW(
+            token,
             app.as_ptr(),
             cmdline.as_mut_ptr(),
             null(),
@@ -736,7 +925,7 @@ fn spawn_and_wait(spec: &WinSpec, sid: PSID, caps: &[PSID], env: &[u16], job: &J
 #[cfg(test)]
 mod tests {
     //! These run on a real Windows machine (the `windows` CI job). They start real commands in
-    //! the AppContainer and check what it can and cannot reach.
+    //! the sandbox and check what they can and cannot reach.
     use super::*;
     use crate::config::SandboxSettings;
     use crate::security::sandbox::{Shell, WinSpec};
@@ -776,7 +965,7 @@ mod tests {
         let spec = spec_in(ws.path(), "exit 0", false, None);
         assert_eq!(run(&spec).unwrap(), 0);
         let count = || {
-            let sid = ContainerSid::open(&spec.profile).unwrap();
+            let sid = CapabilitySid::derive(&spec.profile).unwrap();
             let w = wide(spec.workspace[0].as_os_str());
             let dacl = Dacl::read(&w).unwrap();
             let n = unsafe { (*dacl.acl).AceCount };
@@ -802,7 +991,16 @@ mod tests {
             let cfg = SandboxSettings::default();
             let ws_p = ws.path().to_path_buf();
             let spec = |c: &str| {
-                WinSpec::build(c, &sh, &ws_p, &[ws_p.clone()], &[ws_p.clone()], &cfg, None).unwrap()
+                WinSpec::build(
+                    c,
+                    &sh,
+                    &ws_p,
+                    std::slice::from_ref(&ws_p),
+                    std::slice::from_ref(&ws_p),
+                    &cfg,
+                    None,
+                )
+                .unwrap()
             };
             let _ = std::fs::remove_file(ws.path().join("ps.txt"));
             let code = run(&spec("Set-Content ps.txt hello; Get-Location")).unwrap();
@@ -827,73 +1025,58 @@ mod tests {
             .find(|p| p.is_file())
     }
 
-    /// Git opens the NUL device (`/dev/null`) every time it starts.
+    /// Git opens the NUL device (`/dev/null`) every time it starts; AppContainers could not.
     #[test]
     fn nul_device_and_git_work() {
         let ws = tempfile::tempdir().unwrap();
-        for (what, c) in [
-            ("cmd: echo > nul", "echo x> nul"),
-            ("cmd: type nul", "type nul"),
-            ("ps: open \\\\.\\NUL rw", "powershell -NoProfile -Command \"[IO.File]::Open('\\\\.\\NUL','Open','ReadWrite').Close()\""),
-            ("ps: open NUL rw", "powershell -NoProfile -Command \"[IO.File]::Open('NUL','Open','ReadWrite').Close()\""),
-            ("git --version", "git --version"),
-        ] {
-            let code = run(&spec_in(ws.path(), c, false, None)).unwrap();
-            println!("NULPROBE {what}: exit {code}");
-        }
-        // Who may open NUL at all: print the device's security descriptor.
-        unsafe {
-            use windows_sys::Win32::Security::Authorization::{
-                ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo,
-                SE_KERNEL_OBJECT,
-            };
-            use windows_sys::Win32::Storage::FileSystem::{
-                CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
-            };
-            let name = wide(OsStr::new(r"\\.\NUL"));
-            let h = CreateFileW(
-                name.as_ptr(),
-                READ_CONTROL,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                null(),
-                OPEN_EXISTING,
-                0,
-                null_mut(),
-            );
-            let mut sd: PSECURITY_DESCRIPTOR = null_mut();
-            let err = GetSecurityInfo(
-                h,
-                SE_KERNEL_OBJECT,
-                DACL_SECURITY_INFORMATION | 16,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                &mut sd,
-            );
-            let mut sddl: PWSTR = null_mut();
-            if err == ERROR_SUCCESS
-                && ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                    sd,
-                    1,
-                    DACL_SECURITY_INFORMATION | 16,
-                    &mut sddl,
-                    null_mut(),
-                ) != 0
-            {
-                let len = (0..).take_while(|&i| *sddl.add(i) != 0).count();
-                println!(
-                    "NULPROBE sddl: {}",
-                    String::from_utf16_lossy(std::slice::from_raw_parts(sddl, len))
-                );
-            } else {
-                println!("NULPROBE sddl: error {err} {}", last_error());
-            }
-        }
+        assert_eq!(
+            run(&spec_in(ws.path(), "echo x> nul", false, None)).unwrap(),
+            0
+        );
+        assert_eq!(
+            run(&spec_in(ws.path(), "type nul", false, None)).unwrap(),
+            0
+        );
         assert_eq!(
             run(&spec_in(ws.path(), "git --version", false, None)).unwrap(),
             0
         );
+        assert_eq!(
+            run(&spec_in(
+                ws.path(),
+                "git init -q && git status",
+                false,
+                None
+            ))
+            .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn runs_at_low_integrity() {
+        let ws = tempfile::tempdir().unwrap();
+        let code = run(&spec_in(
+            ws.path(),
+            "whoami /groups > groups.txt",
+            false,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(code, 0);
+        let g = std::fs::read_to_string(ws.path().join("groups.txt")).unwrap();
+        assert!(g.contains("Low Mandatory Level"), "{g}");
+    }
+
+    /// Users may create folders in C:\ProgramData; the low integrity level still stops it.
+    #[test]
+    fn places_users_may_write_are_still_read_only() {
+        let ws = tempfile::tempdir().unwrap();
+        let name = format!("vmax-probe-{}", std::process::id());
+        let target = PathBuf::from(r"C:\ProgramData").join(&name);
+        let c = format!("mkdir \"{}\"", target.display());
+        assert_ne!(run(&spec_in(ws.path(), &c, false, None)).unwrap(), 0);
+        assert!(!target.exists());
     }
 
     #[test]
@@ -943,7 +1126,7 @@ mod tests {
         let e = run(&spec).unwrap_err();
         assert!(e.to_string().contains("refusing"), "{e}");
         // And nothing was granted on the would-be workspace.
-        let sid = ContainerSid::open(&spec.profile).unwrap();
+        let sid = CapabilitySid::derive(&spec.profile).unwrap();
         let dacl = Dacl::read(&wide(spec.workspace[0].as_os_str())).unwrap();
         assert_eq!(dacl.entries_for(sid.0).0, 0);
     }
@@ -992,16 +1175,5 @@ mod tests {
         let code = run(&spec_in(ws.path(), &c, false, None)).unwrap();
         let _ = std::fs::remove_file(&probe);
         assert_ne!(code, 0, "the container read a file in the user profile");
-    }
-
-    #[test]
-    fn network_is_off_unless_enabled() {
-        let ws = tempfile::tempdir().unwrap();
-        // PowerShell ships with Windows and can make a TCP connection without extra tools. It
-        // tries a few times and prints why a connection failed.
-        let ps = "powershell -NoProfile -Command \"$e = ''; foreach ($i in 1..5) { try { (New-Object Net.Sockets.TcpClient).Connect('github.com', 443); exit 0 } catch { $e = $_.Exception.Message; Start-Sleep -Seconds 2 } }; Write-Output ('network: ' + $e); exit 3\"";
-        assert_eq!(run(&spec_in(ws.path(), ps, false, None)).unwrap(), 3);
-        // With network on, the same connection works (CI runners have internet access).
-        assert_eq!(run(&spec_in(ws.path(), ps, true, None)).unwrap(), 0);
     }
 }
