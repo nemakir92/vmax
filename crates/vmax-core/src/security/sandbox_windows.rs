@@ -44,20 +44,21 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SetEntriesInAclW,
-    SetNamedSecurityInfoW, ACCESS_MODE, EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE,
-    SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+    GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, ACCESS_MODE, EXPLICIT_ACCESS_W,
+    GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
+    TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
-    CreateRestrictedToken, CreateWellKnownSid, DeriveCapabilitySidsFromName, EqualSid, GetAce,
-    GetLengthSid, GetSecurityDescriptorDacl, GetSecurityDescriptorSacl, GetTokenInformation,
-    SetTokenInformation, TokenDefaultDacl, TokenGroups, TokenIntegrityLevel, TokenUser,
-    WinAuthenticatedUserSid, WinBuiltinAdministratorsSid, WinBuiltinUsersSid, WinLowLabelSid,
-    WinRestrictedCodeSid, WinWorldSid, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION,
-    DISABLE_MAX_PRIVILEGE, LABEL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-    TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_GROUPS,
-    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE,
+    CreateRestrictedToken, CreateWellKnownSid, EqualSid, GetAce, GetLengthSid,
+    GetSecurityDescriptorDacl, GetSecurityDescriptorSacl, GetTokenInformation, SetTokenInformation,
+    TokenDefaultDacl, TokenGroups, TokenIntegrityLevel, TokenUser, WinAuthenticatedUserSid,
+    WinBuiltinAdministratorsSid, WinBuiltinUsersSid, WinLowLabelSid, WinRestrictedCodeSid,
+    WinWorldSid, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE,
+    LABEL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SECURITY_MAX_SID_SIZE,
+    SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_ADJUST_DEFAULT,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_MANDATORY_LABEL,
+    TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ALL_ACCESS, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
@@ -126,8 +127,8 @@ pub fn run(spec: &WinSpec) -> Result<i32> {
             );
         }
     }
-    let project = CapabilitySid::derive(&spec.profile)?;
-    let shared = CapabilitySid::derive(SHARED_CAPABILITY)?;
+    let project = NamedSid::derive(&spec.profile)?;
+    let shared = NamedSid::derive(SHARED_CAPABILITY)?;
     let everyone = WellKnownSid::new(WinWorldSid)?;
     let users = WellKnownSid::new(WinBuiltinUsersSid)?;
     let authenticated = WellKnownSid::new(WinAuthenticatedUserSid)?;
@@ -318,7 +319,15 @@ fn sandbox_token(restricting: &[PSID], project: PSID) -> Result<Handle> {
         )
     } == 0
     {
-        bail!("CreateRestrictedToken failed: {}", last_error());
+        let err = last_error();
+        let names: Vec<String> = restrict
+            .iter()
+            .map(|a| sid_string(a.Sid).unwrap_or_default())
+            .collect();
+        bail!(
+            "CreateRestrictedToken failed: {err} (restricting SIDs: {})",
+            names.join(", ")
+        );
     }
     let rt = Handle(rt);
 
@@ -488,48 +497,34 @@ impl WellKnownSid {
     }
 }
 
-/// A SID derived from a name (`DeriveCapabilitySidsFromName`), freed with LocalFree. Used for
-/// the per-project and shared sandbox identities.
-struct CapabilitySid(PSID);
+/// A SID derived from a name, freed with LocalFree. Used for the per-project and shared
+/// sandbox identities. It is `S-1-9-a-b-c-d` (the resource-manager authority, which Windows
+/// leaves to applications) with the sub-authorities taken from a SHA-256 of the name.
+/// Capability SIDs (`S-1-15-3-…`) cannot be used: `CreateRestrictedToken` rejects them as
+/// restricting SIDs.
+struct NamedSid(PSID);
 
-impl CapabilitySid {
+impl NamedSid {
     fn derive(name: &str) -> Result<Self> {
-        let n = wide(OsStr::new(name));
-        let (mut groups, mut ngroups) = (null_mut::<PSID>(), 0u32);
-        let (mut sids, mut nsids) = (null_mut::<PSID>(), 0u32);
-        // SAFETY: `n` is NUL-terminated; the API allocates both arrays and every SID in them
-        // with LocalAlloc. We free all of them except the one SID we keep.
-        unsafe {
-            if DeriveCapabilitySidsFromName(
-                n.as_ptr(),
-                &mut groups,
-                &mut ngroups,
-                &mut sids,
-                &mut nsids,
-            ) == 0
-            {
-                bail!("could not derive the {name} SID: {}", last_error());
-            }
-            for i in 0..ngroups as usize {
-                LocalFree(*groups.add(i) as _);
-            }
-            LocalFree(groups as _);
-            let keep = if nsids > 0 { *sids } else { null_mut() };
-            for i in 1..nsids as usize {
-                LocalFree(*sids.add(i) as _);
-            }
-            LocalFree(sids as _);
-            if keep.is_null() {
-                bail!("no SID for {name}");
-            }
-            Ok(Self(keep))
+        use sha2::{Digest, Sha256};
+        let h = Sha256::digest(format!("vmax-sandbox:{name}").as_bytes());
+        let sub: Vec<String> = h[..16]
+            .chunks(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]).to_string())
+            .collect();
+        let text = wide(OsStr::new(&format!("S-1-9-{}", sub.join("-"))));
+        let mut sid: PSID = null_mut();
+        // SAFETY: `text` is NUL-terminated; the API allocates the SID with LocalAlloc.
+        if unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut sid) } == 0 {
+            bail!("could not make the {name} SID: {}", last_error());
         }
+        Ok(Self(sid))
     }
 }
 
-impl Drop for CapabilitySid {
+impl Drop for NamedSid {
     fn drop(&mut self) {
-        // SAFETY: allocated by DeriveCapabilitySidsFromName with LocalAlloc.
+        // SAFETY: allocated by ConvertStringSidToSidW with LocalAlloc.
         unsafe { LocalFree(self.0 as _) };
     }
 }
@@ -965,7 +960,7 @@ mod tests {
         let spec = spec_in(ws.path(), "exit 0", false, None);
         assert_eq!(run(&spec).unwrap(), 0);
         let count = || {
-            let sid = CapabilitySid::derive(&spec.profile).unwrap();
+            let sid = NamedSid::derive(&spec.profile).unwrap();
             let w = wide(spec.workspace[0].as_os_str());
             let dacl = Dacl::read(&w).unwrap();
             let n = unsafe { (*dacl.acl).AceCount };
@@ -1126,7 +1121,7 @@ mod tests {
         let e = run(&spec).unwrap_err();
         assert!(e.to_string().contains("refusing"), "{e}");
         // And nothing was granted on the would-be workspace.
-        let sid = CapabilitySid::derive(&spec.profile).unwrap();
+        let sid = NamedSid::derive(&spec.profile).unwrap();
         let dacl = Dacl::read(&wide(spec.workspace[0].as_os_str())).unwrap();
         assert_eq!(dacl.entries_for(sid.0).0, 0);
     }
