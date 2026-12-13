@@ -55,7 +55,7 @@ Status: **Shipped**; **Partly**: partly shipped, or available through an extensi
 * **Managed settings** that only tighten: deny/ask rules, `disable_bypass`, `managed_allow_only`, required sandbox, provider and model allow-lists, feature switches, MCP allow-list, update controls; `vmax policy`.
 * **Audit log** (hash-chained JSONL, `vmax audit verify|tail`) and **OpenTelemetry** export (OTLP/HTTP logs and metrics).
 * **Docs and community**: mdBook site published to GitHub Pages, admin and configuration guides, SECURITY/CONTRIBUTING/CODE_OF_CONDUCT, issue and PR templates, CHANGELOG.
-* Deferred at the time: a native Windows sandbox (AppContainer / Job Objects), since added (see "Native Windows sandbox" below). Other package managers (Scoop, winget, apt) are not planned yet.
+* Deferred at the time: a native Windows sandbox (Job Objects), since added (see "Native Windows sandbox" below). Other package managers (Scoop, winget, apt) are not planned yet.
 
 ## v0.8: reasoning controls
 * One `effort` setting (`none` … `max`) mapped to Claude adaptive thinking + `output_config.effort`, manual `budget_tokens` for older Claude models, OpenAI `reasoning_effort` and OpenRouter `reasoning`.
@@ -86,10 +86,10 @@ Status: **Shipped**; **Partly**: partly shipped, or available through an extensi
 * **Native browser tool:** a headless Chromium driven over CDP (`chromiumoxide`) with `navigate`, `click`, `type`, `screenshot`, DOM snapshot and console/network logs, so the agent can check UI changes against a local dev server. It sits under a separate `Browser` permission kind with a domain allow-list.
 * **Computer use:** screenshots plus input events behind an explicit per-app approval.
 * **`vmax daemon`:** cron-like scheduled jobs and watch triggers (file changes, CI status, a webhook) that run headless sessions and send notifications to Slack, email or desktop.
-* PDF/DOCX reading in `Read`, MCP OAuth, replacing `chrono` with `jiff`, a native Windows sandbox (AppContainer / Job Objects), and a plugin marketplace (`vmax plugin install <git-url>` with pinned hashes).
+* PDF/DOCX reading in `Read`, MCP OAuth, replacing `chrono` with `jiff`, a native Windows sandbox (Job Objects), and a plugin marketplace (`vmax plugin install <git-url>` with pinned hashes).
 
 ## Native Windows sandbox
-* Shell commands, checks and language servers run in a per-project AppContainer inside a Job Object (`security/sandbox_windows.rs`), tested on a real Windows machine in CI.
+* Shell commands, checks and language servers run under a restricted, low-integrity token with a per-project SID, inside a Job Object (`security/sandbox_windows.rs`), tested on a real Windows machine in CI.
 * Next: Windows release archives and an installer (`install.ps1`), so native Windows no longer needs a build from source; hooks, `daemon`, `eval` and `cloud` without a POSIX shell.
 
 ## Phase 3: platform and surfaces

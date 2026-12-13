@@ -49,8 +49,10 @@ In the owner's agreed order of payoff (see also `docs/ROADMAP.md`):
    handoff between devices.
 3. **Plugin marketplace:** `vmax plugin install <git-url>` with pinned hashes and signature checks.
 4. **Voice and computer use:** push-to-talk with local Whisper; desktop control with per-app approval.
-5. **Native Windows sandbox:** in progress on `claude/nifty-mayer-xbhb6y`
-   (`security/sandbox_windows.rs`, tested by the `windows` CI job). Still to do: Windows release
+5. **Native Windows sandbox:** restricted low-integrity token + Job Object
+   (`security/sandbox_windows.rs`, tested by the `windows` CI job). It does not block the
+   network (AppContainers could, but cannot open `NUL`, which breaks git). Still to do: an
+   optional network block, Windows release
    archives + `install.ps1`, and hooks/daemon/eval/cloud without a POSIX shell.
 
 ## How the owner works
