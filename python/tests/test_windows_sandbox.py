@@ -57,7 +57,7 @@ class WindowsSandbox(unittest.TestCase):
             f.write("SECRET-NOTE")
         ev = self.run_vmax([
             # Commands run in PowerShell on Windows.
-            [{"tool": "Bash", "input": {"command": "Set-Content inside.txt inside; $env:VMAX_SANDBOX"}}],
+            [{"tool": "Bash", "input": {"command": "Set-Content inside.txt inside; $env:VMAX_SANDBOX; (Get-Location).Path; [Environment]::CurrentDirectory; (Resolve-Path inside.txt).Path"}}],
             [{"tool": "Bash", "input": {"command": "Set-Content ..\\outside.txt escaped"}}],
             [{"tool": "Bash", "input": {"command": "Get-Content ..\\home\\notes.txt"}}],
             [{"tool": "Bash", "input": {"command": "git --version"}}],
@@ -66,7 +66,7 @@ class WindowsSandbox(unittest.TestCase):
         self.assertEqual(len(outs), 4, ev)
         self.assertFalse(outs[0]["is_error"], outs[0])
         self.assertIn("appcontainer", outs[0]["output"])
-        self.assertTrue(os.path.exists(os.path.join(self.repo, "inside.txt")))
+        self.assertTrue(os.path.exists(os.path.join(self.repo, "inside.txt")), (self.repo, outs[0]["output"]))
         self.assertTrue(outs[1]["is_error"], outs[1])
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "outside.txt")))
         self.assertTrue(outs[2]["is_error"], outs[2])
