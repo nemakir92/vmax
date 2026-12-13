@@ -799,8 +799,32 @@ mod tests {
         std::fs::write(ssh.join("id_rsa"), "SECRET").unwrap();
         let ws = home.path().to_path_buf();
         let c = format!("type \"{}\"", plain_path(&ssh.join("id_rsa")).display());
-        let code = run(&spec_in(&ws, &c, false, Some(home.path()))).unwrap();
-        assert_ne!(code, 0, "the container read a hidden credential file");
+        let spec = spec_in(&ws, &c, false, Some(home.path()));
+        let code = run(&spec).unwrap();
+        let icacls = |p: &Path| {
+            let o = std::process::Command::new("icacls")
+                .arg(plain_path(p))
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&o.stdout).to_string()
+        };
+        let sid = ContainerSid::open(&spec.profile).unwrap();
+        let mut sid_s: PWSTR = null_mut();
+        let sid_s = unsafe {
+            ConvertSidToStringSidW(sid.0, &mut sid_s);
+            let len = (0..).take_while(|&i| *sid_s.add(i) != 0).count();
+            String::from_utf16_lossy(std::slice::from_raw_parts(sid_s, len))
+        };
+        assert_ne!(
+            code,
+            0,
+            "the container read a hidden credential file\ncontainer {sid_s}\nhidden {:?}\nworkspace {:?}\n{}\n{}\n{}",
+            spec.hidden,
+            spec.workspace,
+            icacls(&ws),
+            icacls(&ssh),
+            icacls(&ssh.join("id_rsa"))
+        );
         let c = format!("echo x> \"{}\"", plain_path(&ssh.join("new")).display());
         assert_ne!(run(&spec_in(&ws, &c, false, Some(home.path()))).unwrap(), 0);
         assert!(!ssh.join("new").exists());
