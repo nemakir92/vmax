@@ -370,7 +370,8 @@ pub fn wrap(
             Ok((a, kind))
         }
         SandboxKind::AppContainer => {
-            let spec = WinSpec::build(command, &shell, cwd, roots, &writable, cfg, home.as_deref());
+            let spec =
+                WinSpec::build(command, &shell, cwd, roots, &writable, cfg, home.as_deref())?;
             let exe = std::env::current_exe()?;
             Ok((
                 vec![
@@ -420,7 +421,7 @@ impl WinSpec {
         writable: &[PathBuf],
         cfg: &SandboxSettings,
         home: Option<&Path>,
-    ) -> WinSpec {
+    ) -> Result<WinSpec> {
         use sha2::{Digest, Sha256};
         let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         let mut keys: Vec<String> = roots
@@ -448,10 +449,22 @@ impl WinSpec {
             .filter(|p| p.exists())
             .map(|p| canon(p))
             .collect();
+        // Access granted to a folder reaches everything inside it, and Windows does not let a
+        // deny entry take it back from an AppContainer. So a folder that holds a credential
+        // folder (or is the home folder) can never be granted.
+        if let Some(w) = workspace.iter().find(|w| is_hidden_or_holds_hidden(w)) {
+            bail!(
+                "the Windows sandbox cannot run commands in {}: it is (or contains) your home \
+                 folder, a credential folder such as .ssh, or V-max's own folder. Open a \
+                 project folder instead.",
+                w.display()
+            );
+        }
         let writable: Vec<PathBuf> = writable
             .iter()
             .map(|p| canon(p))
             .filter(|p| !workspace.iter().any(|w| p.starts_with(w)))
+            .filter(|p| !is_hidden_or_holds_hidden(p))
             .collect();
         // Executables on PATH must be readable to run. Folders that hold (or are) a credential
         // folder or the home folder itself are never granted wholesale.
@@ -488,7 +501,7 @@ impl WinSpec {
                 ),
             ),
         };
-        WinSpec {
+        Ok(WinSpec {
             profile,
             program,
             command_line,
@@ -498,7 +511,7 @@ impl WinSpec {
             readable,
             hidden,
             network: cfg.network,
-        }
+        })
     }
 
     pub fn encode(&self) -> String {
@@ -608,7 +621,8 @@ mod spec_tests {
             std::slice::from_ref(&a),
             &cfg,
             None,
-        );
+        )
+        .unwrap();
         let sb = WinSpec::build(
             "echo hi",
             &sh,
@@ -617,7 +631,8 @@ mod spec_tests {
             std::slice::from_ref(&b),
             &cfg,
             None,
-        );
+        )
+        .unwrap();
         assert_ne!(sa.profile, sb.profile);
         assert!(sa.profile.len() <= 64);
         assert_eq!(WinSpec::decode(&sa.encode()).unwrap(), sa);
@@ -630,11 +645,47 @@ mod spec_tests {
         let d = tempfile::tempdir().unwrap();
         let cfg = SandboxSettings::default();
         let sh = Shell::Cmd(r"C:\Windows\System32\cmd.exe".into());
-        let s = WinSpec::build(r#"echo "x" & dir"#, &sh, d.path(), &[], &[], &cfg, None);
+        let s = WinSpec::build(r#"echo "x" & dir"#, &sh, d.path(), &[], &[], &cfg, None).unwrap();
         assert_eq!(
             s.command_line,
             r#"C:\Windows\System32\cmd.exe /D /S /C "echo "x" & dir""#
         );
+    }
+
+    #[test]
+    fn a_workspace_holding_credentials_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        let sh = Shell::Posix("bash".into());
+        let cfg = SandboxSettings::default();
+        for ws in [home.clone(), home.join(".ssh")] {
+            let e = WinSpec::build(
+                "x",
+                &sh,
+                &ws,
+                std::slice::from_ref(&ws),
+                &[],
+                &cfg,
+                Some(&home),
+            )
+            .unwrap_err();
+            assert!(e.to_string().contains("Open a project folder"), "{e}");
+        }
+        // A cache that holds a credential folder is dropped rather than granted.
+        let ws = d.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let s = WinSpec::build(
+            "x",
+            &sh,
+            &ws,
+            std::slice::from_ref(&ws),
+            std::slice::from_ref(&home),
+            &cfg,
+            Some(&home),
+        )
+        .unwrap();
+        assert!(s.writable.is_empty());
     }
 
     #[test]
@@ -663,7 +714,8 @@ mod spec_tests {
             std::slice::from_ref(&ws),
             &cfg,
             Some(&home),
-        );
+        )
+        .unwrap();
         let ssh = std::fs::canonicalize(&ssh).unwrap();
         let home = std::fs::canonicalize(&home).unwrap();
         assert!(s.hidden.contains(&ssh));

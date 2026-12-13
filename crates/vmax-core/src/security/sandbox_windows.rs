@@ -6,13 +6,15 @@
 //! 1. Opens the AppContainer profile for this set of workspace roots, creating it the first
 //!    time. Every project gets its own container identity (SID), so access granted to one
 //!    project's folder never carries over to another.
-//! 2. Makes sure the container may write to the workspace roots and caches, and read the
-//!    configured toolchain folders and the folders on `PATH`, by adding an access entry for the
-//!    container's SID to those folders' ACLs. The entry is added once and kept, since
-//!    rewriting the ACL of a large tree on every command would be slow.
-//! 3. Adds an explicit *deny* entry for the container on every credential folder and on V-max's
-//!    home whenever the container could otherwise reach it (for example a workspace that holds
-//!    `~/.ssh`). Explicit deny entries win over inherited grants.
+//! 2. Refuses to go on if the workspace, a cache or a toolchain folder is (or holds) a
+//!    credential folder or V-max's home. Access granted to a folder reaches everything inside
+//!    it, and Windows does not let a deny entry take that back from an AppContainer (checked on
+//!    a real machine), so such a folder must never be granted at all.
+//! 3. Makes sure this project's container may write to the workspace roots, and that every
+//!    V-max container (through the shared `vmaxSandboxShared` capability) may write to the
+//!    caches and read the configured toolchain folders and the folders on `PATH`. Each grant is
+//!    an entry in the folder's ACL, added once and kept, since rewriting the ACL of a large
+//!    tree on every command would be slow.
 //! 4. Starts the shell suspended in the AppContainer. The network capabilities are granted
 //!    only when `sandbox.network` is on, so by default the command has no network.
 //! 5. Puts it in a Job Object that kills the whole process tree when the helper exits (or is
@@ -37,7 +39,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW,
-    ACCESS_MODE, DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT,
+    ACCESS_MODE, EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT,
     TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::{
@@ -101,6 +103,26 @@ const READ_MASK: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
 
 /// Run the spec's command in the sandbox and return its exit code.
 pub fn run(spec: &WinSpec) -> Result<i32> {
+    // Windows does not let a deny entry take access back from an AppContainer, so nothing that
+    // holds a credential folder may ever be granted (the spec builder refuses this too).
+    for p in spec
+        .workspace
+        .iter()
+        .chain(&spec.writable)
+        .chain(&spec.readable)
+    {
+        if let Some(h) = spec
+            .hidden
+            .iter()
+            .find(|h| h.starts_with(p) || p.starts_with(h))
+        {
+            bail!(
+                "refusing to give the sandbox {}: it holds {}",
+                p.display(),
+                h.display()
+            );
+        }
+    }
     let sid = ContainerSid::open(&spec.profile)?;
     let shared = CapabilitySid::derive(SHARED_CAPABILITY)?;
     let any_package = WellKnownSid::new(WinBuiltinAnyPackageSid)?;
@@ -119,21 +141,22 @@ pub fn run(spec: &WinSpec) -> Result<i32> {
     for r in &spec.readable {
         let _ = grant(r, shared.0, &reach, READ_MASK);
     }
-    for h in &spec.hidden {
-        for who in [sid.0, shared.0] {
-            deny(h, who, &reach)
-                .with_context(|| format!("could not hide {} from the sandbox", h.display()))?;
-        }
-    }
-
-    // A private temp folder: the container's own folder under %LOCALAPPDATA%\Packages.
+    // The command's environment: ours (already scrubbed by the parent), with a private temp
+    // folder, the container's own folder under %LOCALAPPDATA%\Packages. Built explicitly rather
+    // than with set_var, which would also change this process.
+    let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        .filter(|(k, _)| {
+            let k = k.to_string_lossy().to_ascii_uppercase();
+            k != "TEMP" && k != "TMP" && k != "VMAX_SANDBOX"
+        })
+        .collect();
     if let Some(dir) = sid.folder() {
         let tmp = dir.join("Temp");
         let _ = std::fs::create_dir_all(&tmp);
-        std::env::set_var("TEMP", &tmp);
-        std::env::set_var("TMP", &tmp);
+        env.push(("TEMP".into(), tmp.clone().into()));
+        env.push(("TMP".into(), tmp.into()));
     }
-    std::env::set_var("VMAX_SANDBOX", "appcontainer");
+    env.push(("VMAX_SANDBOX".into(), "appcontainer".into()));
 
     let mut net: Vec<WellKnownSid> = vec![];
     if spec.network {
@@ -148,7 +171,7 @@ pub fn run(spec: &WinSpec) -> Result<i32> {
     let mut caps: Vec<PSID> = vec![shared.0];
     caps.extend(net.iter().map(|n| n.ptr()));
     let job = Job::new()?;
-    let code = spawn_and_wait(spec, sid.0, &caps, &job)?;
+    let code = spawn_and_wait(spec, sid.0, &caps, &env_block(env), &job)?;
     drop(job); // kills anything the command left running
     Ok(code)
 }
@@ -461,17 +484,6 @@ fn grant(path: &Path, who: PSID, reach: &[PSID], mask: u32) -> Result<()> {
     dacl.add(&w, who, mask, GRANT_ACCESS, path.is_dir())
 }
 
-/// Deny `who` all access to `path` if any SID in `reach` is allowed in there and `who` is not
-/// denied yet. Folders nothing reaches are left untouched.
-fn deny(path: &Path, who: PSID, reach: &[PSID]) -> Result<()> {
-    let w = wide(path.as_os_str());
-    let dacl = Dacl::read(&w)?;
-    if dacl.entries_for(who).1 || dacl.allowed_any(reach) & FILE_ALL_ACCESS == 0 {
-        return Ok(());
-    }
-    dacl.add(&w, who, FILE_ALL_ACCESS, DENY_ACCESS, path.is_dir())
-}
-
 /// A Job Object that kills its processes when closed and blocks UI access.
 struct Job(HANDLE);
 
@@ -585,7 +597,25 @@ impl Drop for AttrList {
     }
 }
 
-fn spawn_and_wait(spec: &WinSpec, sid: PSID, caps: &[PSID], job: &Job) -> Result<i32> {
+/// A CreateProcess environment block: `NAME=value` strings sorted by name (case-insensitively,
+/// as Windows expects), each NUL-terminated, then one more NUL.
+fn env_block(mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)>) -> Vec<u16> {
+    vars.sort_by_key(|(k, _)| k.to_string_lossy().to_uppercase());
+    let mut b: Vec<u16> = vec![];
+    for (k, v) in vars {
+        if k.is_empty() {
+            continue;
+        }
+        b.extend(k.encode_wide());
+        b.push(b'=' as u16);
+        b.extend(v.encode_wide());
+        b.push(0);
+    }
+    b.push(0);
+    b
+}
+
+fn spawn_and_wait(spec: &WinSpec, sid: PSID, caps: &[PSID], env: &[u16], job: &Job) -> Result<i32> {
     let mut cap_attrs: Vec<SID_AND_ATTRIBUTES> = caps
         .iter()
         .map(|c| SID_AND_ATTRIBUTES {
@@ -667,7 +697,7 @@ fn spawn_and_wait(spec: &WinSpec, sid: PSID, caps: &[PSID], job: &Job) -> Result
             null(),
             if handles.is_empty() { 0 } else { 1 },
             EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
-            null(),
+            env.as_ptr() as _,
             cwd.as_ptr(),
             &si.StartupInfo,
             &mut pi,
@@ -730,6 +760,7 @@ mod tests {
             &cfg,
             home,
         )
+        .unwrap()
     }
 
     #[test]
@@ -790,44 +821,53 @@ mod tests {
     }
 
     #[test]
-    fn credential_folders_inside_the_workspace_are_denied() {
-        // A "home" that is also the workspace: the worst case, where the grant on the
-        // workspace would otherwise reach .ssh.
+    fn a_workspace_holding_credentials_is_never_granted() {
+        // The builder refuses such a workspace; the helper must refuse it too, before it
+        // touches any ACL, even if handed one.
         let home = tempfile::tempdir().unwrap();
         let ssh = home.path().join(".ssh");
         std::fs::create_dir_all(&ssh).unwrap();
         std::fs::write(ssh.join("id_rsa"), "SECRET").unwrap();
-        let ws = home.path().to_path_buf();
+        let ws = tempfile::tempdir().unwrap();
         let c = format!("type \"{}\"", plain_path(&ssh.join("id_rsa")).display());
-        let spec = spec_in(&ws, &c, false, Some(home.path()));
-        let code = run(&spec).unwrap();
-        let icacls = |p: &Path| {
-            let o = std::process::Command::new("icacls")
-                .arg(plain_path(p))
-                .output()
-                .unwrap();
-            String::from_utf8_lossy(&o.stdout).to_string()
-        };
+        let mut spec = spec_in(ws.path(), &c, false, Some(home.path()));
+        spec.workspace = vec![std::fs::canonicalize(home.path()).unwrap()];
+        let e = run(&spec).unwrap_err();
+        assert!(e.to_string().contains("refusing"), "{e}");
+        // And nothing was granted on the would-be workspace.
         let sid = ContainerSid::open(&spec.profile).unwrap();
-        let mut sid_s: PWSTR = null_mut();
-        let sid_s = unsafe {
-            ConvertSidToStringSidW(sid.0, &mut sid_s);
-            let len = (0..).take_while(|&i| *sid_s.add(i) != 0).count();
-            String::from_utf16_lossy(std::slice::from_raw_parts(sid_s, len))
-        };
-        assert_ne!(
-            code,
-            0,
-            "the container read a hidden credential file\ncontainer {sid_s}\nhidden {:?}\nworkspace {:?}\n{}\n{}\n{}",
-            spec.hidden,
-            spec.workspace,
-            icacls(&ws),
-            icacls(&ssh),
-            icacls(&ssh.join("id_rsa"))
-        );
+        let dacl = Dacl::read(&wide(spec.workspace[0].as_os_str())).unwrap();
+        assert_eq!(dacl.entries_for(sid.0).0, 0);
+    }
+
+    #[test]
+    fn credential_folders_stay_unreadable_next_to_the_workspace() {
+        // Home holds both the project and .ssh: the project is granted, .ssh is not reached.
+        let home = tempfile::tempdir().unwrap();
+        let ssh = home.path().join(".ssh");
+        let ws = home.path().join("project");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ssh.join("id_rsa"), "SECRET").unwrap();
+        let c = format!("type \"{}\"", plain_path(&ssh.join("id_rsa")).display());
+        assert_ne!(run(&spec_in(&ws, &c, false, Some(home.path()))).unwrap(), 0);
         let c = format!("echo x> \"{}\"", plain_path(&ssh.join("new")).display());
         assert_ne!(run(&spec_in(&ws, &c, false, Some(home.path()))).unwrap(), 0);
         assert!(!ssh.join("new").exists());
+    }
+
+    #[test]
+    fn temp_is_private_and_our_environment_is_unchanged() {
+        let ws = tempfile::tempdir().unwrap();
+        let before = std::env::var_os("TEMP");
+        let c = "echo %TEMP%> temp.txt";
+        assert_eq!(run(&spec_in(ws.path(), c, false, None)).unwrap(), 0);
+        assert_eq!(std::env::var_os("TEMP"), before);
+        let t = std::fs::read_to_string(ws.path().join("temp.txt")).unwrap();
+        assert!(
+            t.contains("Packages") && t.trim_end().ends_with("Temp"),
+            "{t}"
+        );
     }
 
     #[test]
