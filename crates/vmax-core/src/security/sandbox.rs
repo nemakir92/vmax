@@ -401,6 +401,9 @@ pub struct WinSpec {
     pub program: PathBuf,
     pub command_line: String,
     pub cwd: PathBuf,
+    /// The workspace roots: writable by this project's container only.
+    pub workspace: Vec<PathBuf>,
+    /// Caches: writable by every V-max container.
     pub writable: Vec<PathBuf>,
     pub readable: Vec<PathBuf>,
     /// Paths the container must not reach even if they sit inside a granted folder.
@@ -440,7 +443,16 @@ impl WinSpec {
             home_real.as_deref().is_some_and(|h| h == p)
                 || hidden.iter().any(|h| h.starts_with(p) || p.starts_with(h))
         };
-        let writable: Vec<PathBuf> = writable.iter().map(|p| canon(p)).collect();
+        let workspace: Vec<PathBuf> = roots
+            .iter()
+            .filter(|p| p.exists())
+            .map(|p| canon(p))
+            .collect();
+        let writable: Vec<PathBuf> = writable
+            .iter()
+            .map(|p| canon(p))
+            .filter(|p| !workspace.iter().any(|w| p.starts_with(w)))
+            .collect();
         // Executables on PATH must be readable to run. Folders that hold (or are) a credential
         // folder or the home folder itself are never granted wholesale.
         let mut readable: Vec<PathBuf> = cfg
@@ -455,7 +467,7 @@ impl WinSpec {
             .filter(|p| p.exists())
             .map(|p| canon(&p))
             .filter(|p| !is_hidden_or_holds_hidden(p))
-            .filter(|p| !writable.iter().any(|w| p.starts_with(w)))
+            .filter(|p| !writable.iter().chain(&workspace).any(|w| p.starts_with(w)))
             .collect();
         readable.sort();
         readable.dedup();
@@ -481,6 +493,7 @@ impl WinSpec {
             program,
             command_line,
             cwd: cwd.to_path_buf(),
+            workspace,
             writable,
             readable,
             hidden,

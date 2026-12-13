@@ -36,19 +36,19 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE, WAIT_FAILED,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, GetEffectiveRightsFromAclW, GetNamedSecurityInfoW, SetEntriesInAclW,
-    SetNamedSecurityInfoW, ACCESS_MODE, DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS,
-    NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    ConvertSidToStringSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW,
+    ACCESS_MODE, DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT,
+    TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName, GetAppContainerFolderPath,
 };
 use windows_sys::Win32::Security::{
-    CreateWellKnownSid, FreeSid, WinBuiltinAnyPackageSid, WinCapabilityInternetClientServerSid,
-    WinCapabilityInternetClientSid, WinCapabilityPrivateNetworkClientServerSid, ACL,
-    DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES,
-    SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-    WELL_KNOWN_SID_TYPE,
+    CreateWellKnownSid, DeriveCapabilitySidsFromName, EqualSid, FreeSid, GetAce,
+    WinBuiltinAnyPackageSid, WinCapabilityInternetClientServerSid, WinCapabilityInternetClientSid,
+    WinCapabilityPrivateNetworkClientServerSid, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION,
+    NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SECURITY_MAX_SID_SIZE,
+    SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT, WELL_KNOWN_SID_TYPE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ALL_ACCESS, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
@@ -81,6 +81,15 @@ use super::sandbox::WinSpec;
 /// SE_GROUP_ENABLED: a capability SID that is in effect.
 const SE_GROUP_ENABLED: u32 = 4;
 
+/// ACE types and flags we read (winnt.h).
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+const INHERIT_ONLY_ACE: u8 = 0x08;
+
+/// The capability every V-max container holds. Toolchain folders (read) and caches (write) are
+/// granted to it, so that happens once per machine rather than once per project.
+const SHARED_CAPABILITY: &str = "vmaxSandboxShared";
+
 /// HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS).
 const HR_ALREADY_EXISTS: i32 = 0x800700B7_u32 as i32;
 
@@ -93,21 +102,28 @@ const READ_MASK: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
 /// Run the spec's command in the sandbox and return its exit code.
 pub fn run(spec: &WinSpec) -> Result<i32> {
     let sid = ContainerSid::open(&spec.profile)?;
+    let shared = CapabilitySid::derive(SHARED_CAPABILITY)?;
     let any_package = WellKnownSid::new(WinBuiltinAnyPackageSid)?;
+    let reach = [sid.0, shared.0, any_package.ptr()];
 
-    for w in &spec.writable {
-        grant(w, sid.0, any_package.ptr(), WRITE_MASK).with_context(|| {
+    for w in &spec.workspace {
+        grant(w, sid.0, &reach, WRITE_MASK).with_context(|| {
             format!("could not give the sandbox write access to {}", w.display())
         })?;
     }
+    // Caches and toolchains: best effort. A cache may belong to another user, and folders such
+    // as Program Files are usually readable already and need administrator rights to change.
+    for w in &spec.writable {
+        let _ = grant(w, shared.0, &reach, WRITE_MASK);
+    }
     for r in &spec.readable {
-        // Best effort: folders such as Program Files are usually readable already and cannot
-        // be changed without administrator rights.
-        let _ = grant(r, sid.0, any_package.ptr(), READ_MASK);
+        let _ = grant(r, shared.0, &reach, READ_MASK);
     }
     for h in &spec.hidden {
-        deny(h, sid.0, any_package.ptr())
-            .with_context(|| format!("could not hide {} from the sandbox", h.display()))?;
+        for who in [sid.0, shared.0] {
+            deny(h, who, &reach)
+                .with_context(|| format!("could not hide {} from the sandbox", h.display()))?;
+        }
     }
 
     // A private temp folder: the container's own folder under %LOCALAPPDATA%\Packages.
@@ -119,18 +135,20 @@ pub fn run(spec: &WinSpec) -> Result<i32> {
     }
     std::env::set_var("VMAX_SANDBOX", "appcontainer");
 
-    let mut caps: Vec<WellKnownSid> = vec![];
+    let mut net: Vec<WellKnownSid> = vec![];
     if spec.network {
         for t in [
             WinCapabilityInternetClientSid,
             WinCapabilityInternetClientServerSid,
             WinCapabilityPrivateNetworkClientServerSid,
         ] {
-            caps.push(WellKnownSid::new(t)?);
+            net.push(WellKnownSid::new(t)?);
         }
     }
+    let mut caps: Vec<PSID> = vec![shared.0];
+    caps.extend(net.iter().map(|n| n.ptr()));
     let job = Job::new()?;
-    let code = spawn_and_wait(spec, sid.0, &mut caps, &job)?;
+    let code = spawn_and_wait(spec, sid.0, &caps, &job)?;
     drop(job); // kills anything the command left running
     Ok(code)
 }
@@ -236,6 +254,51 @@ impl WellKnownSid {
     }
 }
 
+/// A custom capability's SID (from `DeriveCapabilitySidsFromName`), freed with LocalFree.
+struct CapabilitySid(PSID);
+
+impl CapabilitySid {
+    fn derive(name: &str) -> Result<Self> {
+        let n = wide(OsStr::new(name));
+        let (mut groups, mut ngroups) = (null_mut::<PSID>(), 0u32);
+        let (mut sids, mut nsids) = (null_mut::<PSID>(), 0u32);
+        // SAFETY: `n` is NUL-terminated; the API allocates both arrays and every SID in them
+        // with LocalAlloc. We free all of them except the one SID we keep.
+        unsafe {
+            if DeriveCapabilitySidsFromName(
+                n.as_ptr(),
+                &mut groups,
+                &mut ngroups,
+                &mut sids,
+                &mut nsids,
+            ) == 0
+            {
+                bail!("could not derive the {name} capability: {}", last_error());
+            }
+            for i in 0..ngroups as usize {
+                LocalFree(*groups.add(i) as _);
+            }
+            LocalFree(groups as _);
+            let keep = if nsids > 0 { *sids } else { null_mut() };
+            for i in 1..nsids as usize {
+                LocalFree(*sids.add(i) as _);
+            }
+            LocalFree(sids as _);
+            if keep.is_null() {
+                bail!("no SID for the {name} capability");
+            }
+            Ok(Self(keep))
+        }
+    }
+}
+
+impl Drop for CapabilitySid {
+    fn drop(&mut self) {
+        // SAFETY: allocated by DeriveCapabilitySidsFromName with LocalAlloc.
+        unsafe { LocalFree(self.0 as _) };
+    }
+}
+
 fn trustee(sid: PSID) -> TRUSTEE_W {
     TRUSTEE_W {
         pMultipleTrustee: null_mut(),
@@ -275,21 +338,47 @@ impl Dacl {
         Ok(Self { acl, sd })
     }
 
-    /// The rights `sid` gets from this DACL alone (not through groups). A NULL DACL allows
-    /// everything.
-    fn rights(&self, sid: PSID) -> u32 {
+    /// What this object's own entries (explicit or inherited) say about `sid`: the rights they
+    /// allow it, and whether one denies it anything. Read directly from the entries:
+    /// `GetEffectiveRightsFromAcl` tries to expand group memberships and fails for AppContainer
+    /// and capability SIDs. A NULL DACL allows everything.
+    fn entries_for(&self, sid: PSID) -> (u32, bool) {
         if self.acl.is_null() {
-            return u32::MAX;
+            return (u32::MAX, false);
         }
-        let t = trustee(sid);
-        let mut r = 0u32;
-        // SAFETY: `acl` belongs to `sd`, alive for `self`; `t` points at a valid SID.
-        let err = unsafe { GetEffectiveRightsFromAclW(self.acl, &t, &mut r) };
-        if err == ERROR_SUCCESS {
-            r
-        } else {
-            0
+        let (mut allowed, mut denied) = (0u32, false);
+        // SAFETY: `acl` belongs to `sd`, alive for `self`. GetAce returns pointers into it, and
+        // allowed/denied ACEs are a 4-byte header, a 32-bit mask, then the SID.
+        unsafe {
+            for i in 0..(*self.acl).AceCount as u32 {
+                let mut ace: *mut core::ffi::c_void = null_mut();
+                if GetAce(self.acl, i, &mut ace) == 0 {
+                    continue;
+                }
+                let h = &*(ace as *const ACE_HEADER);
+                if h.AceFlags & INHERIT_ONLY_ACE != 0
+                    || (h.AceType != ACCESS_ALLOWED_ACE_TYPE && h.AceType != ACCESS_DENIED_ACE_TYPE)
+                {
+                    continue;
+                }
+                let mask = std::ptr::read_unaligned((ace as *const u8).add(4).cast::<u32>());
+                let ace_sid = (ace as *mut u8).add(8) as PSID;
+                if EqualSid(ace_sid, sid) == 0 {
+                    continue;
+                }
+                if h.AceType == ACCESS_DENIED_ACE_TYPE {
+                    denied = true;
+                } else {
+                    allowed |= map_generic(mask);
+                }
+            }
         }
+        (allowed, denied)
+    }
+
+    /// The rights any of `sids` is allowed by this object's entries.
+    fn allowed_any(&self, sids: &[PSID]) -> u32 {
+        sids.iter().fold(0, |a, s| a | self.entries_for(*s).0)
     }
 
     fn add(&self, path: &[u16], sid: PSID, mask: u32, mode: ACCESS_MODE, dir: bool) -> Result<()> {
@@ -329,6 +418,28 @@ impl Dacl {
     }
 }
 
+/// Turn GENERIC_* bits into the file rights they stand for.
+fn map_generic(mask: u32) -> u32 {
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    const GENERIC_EXECUTE: u32 = 0x2000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    let mut m = mask & 0x0FFF_FFFF;
+    if mask & GENERIC_ALL != 0 {
+        m |= FILE_ALL_ACCESS;
+    }
+    if mask & GENERIC_READ != 0 {
+        m |= FILE_GENERIC_READ;
+    }
+    if mask & GENERIC_WRITE != 0 {
+        m |= FILE_GENERIC_WRITE;
+    }
+    if mask & GENERIC_EXECUTE != 0 {
+        m |= FILE_GENERIC_EXECUTE;
+    }
+    m
+}
+
 impl Drop for Dacl {
     fn drop(&mut self) {
         if !self.sd.is_null() {
@@ -338,25 +449,27 @@ impl Drop for Dacl {
     }
 }
 
-/// Give the container `mask` on `path` (and, for a folder, everything below it), unless it
-/// already has it.
-fn grant(path: &Path, sid: PSID, any_package: PSID, mask: u32) -> Result<()> {
+/// Give `who` `mask` on `path` (and, for a folder, everything below it), unless one of the
+/// SIDs in `reach` (the container, the shared capability, ALL APPLICATION PACKAGES) already has
+/// it there.
+fn grant(path: &Path, who: PSID, reach: &[PSID], mask: u32) -> Result<()> {
     let w = wide(path.as_os_str());
     let dacl = Dacl::read(&w)?;
-    if dacl.rights(sid) & mask == mask || dacl.rights(any_package) & mask == mask {
+    if dacl.allowed_any(reach) & mask == mask {
         return Ok(());
     }
-    dacl.add(&w, sid, mask, GRANT_ACCESS, path.is_dir())
+    dacl.add(&w, who, mask, GRANT_ACCESS, path.is_dir())
 }
 
-/// Deny the container all access to `path` if it could reach it in any way.
-fn deny(path: &Path, sid: PSID, any_package: PSID) -> Result<()> {
+/// Deny `who` all access to `path` if any SID in `reach` is allowed in there and `who` is not
+/// denied yet. Folders nothing reaches are left untouched.
+fn deny(path: &Path, who: PSID, reach: &[PSID]) -> Result<()> {
     let w = wide(path.as_os_str());
     let dacl = Dacl::read(&w)?;
-    if dacl.rights(sid) & FILE_ALL_ACCESS == 0 && dacl.rights(any_package) & FILE_ALL_ACCESS == 0 {
+    if dacl.entries_for(who).1 || dacl.allowed_any(reach) & FILE_ALL_ACCESS == 0 {
         return Ok(());
     }
-    dacl.add(&w, sid, FILE_ALL_ACCESS, DENY_ACCESS, path.is_dir())
+    dacl.add(&w, who, FILE_ALL_ACCESS, DENY_ACCESS, path.is_dir())
 }
 
 /// A Job Object that kills its processes when closed and blocks UI access.
@@ -472,11 +585,11 @@ impl Drop for AttrList {
     }
 }
 
-fn spawn_and_wait(spec: &WinSpec, sid: PSID, caps: &mut [WellKnownSid], job: &Job) -> Result<i32> {
+fn spawn_and_wait(spec: &WinSpec, sid: PSID, caps: &[PSID], job: &Job) -> Result<i32> {
     let mut cap_attrs: Vec<SID_AND_ATTRIBUTES> = caps
-        .iter_mut()
+        .iter()
         .map(|c| SID_AND_ATTRIBUTES {
-            Sid: c.0.as_mut_ptr() as PSID,
+            Sid: *c,
             Attributes: SE_GROUP_ENABLED,
         })
         .collect();
@@ -624,6 +737,24 @@ mod tests {
         let ws = tempfile::tempdir().unwrap();
         assert_eq!(run(&spec_in(ws.path(), "exit 0", false, None)).unwrap(), 0);
         assert_eq!(run(&spec_in(ws.path(), "exit 7", false, None)).unwrap(), 7);
+    }
+
+    #[test]
+    fn grants_are_written_once() {
+        let ws = tempfile::tempdir().unwrap();
+        let spec = spec_in(ws.path(), "exit 0", false, None);
+        assert_eq!(run(&spec).unwrap(), 0);
+        let count = || {
+            let sid = ContainerSid::open(&spec.profile).unwrap();
+            let w = wide(spec.workspace[0].as_os_str());
+            let dacl = Dacl::read(&w).unwrap();
+            let n = unsafe { (*dacl.acl).AceCount };
+            (n, dacl.entries_for(sid.0).0 & WRITE_MASK == WRITE_MASK)
+        };
+        let (before, granted) = count();
+        assert!(granted, "the workspace was not granted to the container");
+        assert_eq!(run(&spec).unwrap(), 0);
+        assert_eq!(count().0, before, "a second command added entries again");
     }
 
     #[test]
