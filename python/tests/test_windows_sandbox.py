@@ -56,12 +56,14 @@ class WindowsSandbox(unittest.TestCase):
         with open(secret, "w") as f:
             f.write("SECRET-NOTE")
         ev = self.run_vmax([
-            [{"tool": "Bash", "input": {"command": "echo inside > inside.txt && echo $VMAX_SANDBOX"}}],
-            [{"tool": "Bash", "input": {"command": "cd .. && echo escaped > outside.txt"}}],
-            [{"tool": "Bash", "input": {"command": "cat ../home/notes.txt"}}],
+            # Commands run in PowerShell on Windows.
+            [{"tool": "Bash", "input": {"command": "Set-Content inside.txt inside; $env:VMAX_SANDBOX"}}],
+            [{"tool": "Bash", "input": {"command": "Set-Content ..\\outside.txt escaped"}}],
+            [{"tool": "Bash", "input": {"command": "Get-Content ..\\home\\notes.txt"}}],
+            [{"tool": "Bash", "input": {"command": "git --version"}}],
             [{"text": "done"}]], "--permission-mode", "bypass")
         outs = self.bash_outputs(ev)
-        self.assertEqual(len(outs), 3, ev)
+        self.assertEqual(len(outs), 4, ev)
         self.assertFalse(outs[0]["is_error"], outs[0])
         self.assertIn("appcontainer", outs[0]["output"])
         self.assertTrue(os.path.exists(os.path.join(self.repo, "inside.txt")))
@@ -69,11 +71,14 @@ class WindowsSandbox(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "outside.txt")))
         self.assertTrue(outs[2]["is_error"], outs[2])
         self.assertNotIn("SECRET-NOTE", outs[2]["output"])
+        # Native tools on PATH (here Git for Windows' git.exe) still run.
+        self.assertFalse(outs[3]["is_error"], outs[3])
+        self.assertIn("git version", outs[3]["output"])
 
     def test_timeout_kills_the_whole_process_tree(self):
         # A background child that would write a file later must die with the command.
         ev = self.run_vmax([
-            [{"tool": "Bash", "input": {"command": "(sleep 8; echo late > late.txt) & sleep 60", "timeout_secs": 3}}],
+            [{"tool": "Bash", "input": {"command": "Start-Process -NoNewWindow powershell -ArgumentList '-NoProfile','-Command','Start-Sleep 8; Set-Content late.txt late'; Start-Sleep 60", "timeout_secs": 3}}],
             [{"text": "done"}]], "--permission-mode", "bypass")
         out = self.bash_outputs(ev)[0]
         self.assertTrue(out["is_error"])

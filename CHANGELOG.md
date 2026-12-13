@@ -13,9 +13,13 @@ versions may change behaviour.
   Windows, since a working sandbox exists there. See [docs/SECURITY.md](docs/SECURITY.md#os-sandbox-securitysandboxrs).
 - New setting `sandbox.readable_paths` (Windows only): extra folders the sandbox may read, such
   as toolchains. Folders on `PATH` are readable automatically.
-- On Windows, commands run in Git for Windows' bash when it is installed, else `cmd.exe`
-  (`VMAX_SHELL` picks another), instead of a `/bin/sh` that does not exist there. The system
-  prompt tells the model which shell it has.
+- On Windows, commands run in PowerShell (`pwsh` 7 when installed, else Windows PowerShell;
+  `VMAX_SHELL` can pick `cmd.exe`) instead of a `/bin/sh` that does not exist there, and the
+  system prompt tells the model which shell it has. Git for Windows' bash cannot run inside an
+  AppContainer, so it is refused while sandboxed.
+- A workspace that is (or holds) the home folder, a credential folder or `~/.vmax` is refused
+  on Windows, with a message to open a project folder: Windows does not let a deny entry take
+  access back from an AppContainer, so such a folder is never granted.
 - A `windows` CI job tests the sandbox on a real Windows machine.
 
 ## 0.15.0

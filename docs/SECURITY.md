@@ -51,7 +51,7 @@ Paths are resolved lexically and then canonicalised through the deepest existing
   * No network capability is granted unless `sandbox.network` is on. With it on, the container gets `internetClient`, `internetClientServer` and `privateNetworkClientServer`. Windows never lets an AppContainer reach `localhost`, even with network on.
   * The Job Object kills the whole process tree when the command ends, times out or is interrupted (including background children), and blocks clipboard, desktop, global-atom and other UI access.
   * The command gets a private temp folder (`%LOCALAPPDATA%\Packages\vmax.sandbox.<hash>\AC\Temp`) and sees `VMAX_SANDBOX=appcontainer`.
-  * The shell is Git for Windows' bash when installed, else `cmd.exe`; `VMAX_SHELL` picks another. WSL's `bash.exe` is never used, because it would run the command in a Linux VM outside the sandbox.
+  * The shell is PowerShell (`pwsh` 7 when installed, else Windows PowerShell); `VMAX_SHELL` can pick `cmd.exe`. Git for Windows' bash cannot run in an AppContainer, because its MSYS runtime needs global named objects an AppContainer may not create, so V-max refuses it while sandboxed. Native tools such as `git.exe`, `cargo`, `node` and `python` work as usual. WSL's `bash.exe` is never used, because it would run the command in a Linux VM outside the sandbox.
 * `sandbox.mode`: `auto` (the default) uses the sandbox if it works and warns once if it does not; `required` refuses to run commands without one; `off` can only be set by user settings or the CLI. **Bypass mode refuses to start without a working sandbox** unless `--dangerously-skip-sandbox` is given, which is meant for disposable containers.
 * The sandbox is probed at startup, because bwrap can be installed but unusable (for example in containers without user namespaces).
 
@@ -74,7 +74,7 @@ Teammates are ordinary agents under the same controls. They inherit the permissi
 ### Known limitations (Phase 1)
 * Checkpoints track edits made through `Write`/`Edit`. Shell-made changes need `/snapshot` (git-based) or a worktree.
 * Redaction is pattern-based, so it reduces risk but cannot guarantee that no secret leaks. Keep production secrets out of developer workspaces.
-* The Windows sandbox leaves the rest of the filesystem readable where Windows itself grants "ALL APPLICATION PACKAGES" access (Windows and Program Files), and the ACL grants it adds stay on the workspace folders after V-max exits. Hooks, the daemon, `eval` setup and `cloud` still expect a POSIX shell, so on Windows they need Git for Windows; WSL2 with bubblewrap remains the most tested setup.
+* The Windows sandbox leaves the rest of the filesystem readable where Windows itself grants "ALL APPLICATION PACKAGES" access (Windows and Program Files), and the ACL grants it adds stay on the workspace folders after V-max exits. Commands run in PowerShell, not bash, and Windows never lets an AppContainer reach `localhost`. Hooks, the daemon, `eval` setup and `cloud` still expect a POSIX shell. WSL2 with bubblewrap remains the most tested setup.
 * Read-only tools (`Read`, `Grep`) run in-process rather than in the sandbox. They are constrained by the path policy instead.
 * MCP servers run unsandboxed with a scrubbed environment. Only configure servers you trust, and use `deny` rules for dangerous tools.
 

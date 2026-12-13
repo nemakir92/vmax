@@ -168,22 +168,9 @@ impl Server {
         roots: &[PathBuf],
         no_sandbox: bool,
     ) -> Result<Arc<Self>> {
-        let cmdline = command
-            .iter()
-            .map(|a| crate::security::sandbox::shell_quote(a))
-            .collect::<Vec<_>>()
-            .join(" ");
-        // `exec` replaces the shell with the server, so killing the child kills the server.
-        // cmd.exe has no exec; the job object (Windows sandbox) or kill_on_drop covers it.
-        let line = if crate::security::sandbox::Shell::detect().is_posix() {
-            format!("exec {cmdline}")
-        } else {
-            command
-                .iter()
-                .map(|a| crate::security::sandbox::windows_quote(a))
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
+        // `exec` (and its PowerShell / cmd equivalents) runs the server as the shell's last
+        // act, so killing the child kills the server.
+        let line = crate::security::sandbox::Shell::detect().exec_line(command);
         let (argv, _) =
             crate::security::sandbox::wrap(&line, root, roots, &settings.sandbox, no_sandbox)?;
         let mut child = tokio::process::Command::from(crate::security::sandbox::command(&argv))

@@ -128,52 +128,76 @@ pub fn shell_quote(a: &str) -> String {
     }
 }
 
-/// The shell that runs commands: bash where there is one, else `sh`. On Windows that is Git
-/// for Windows' bash, else `cmd.exe`.
+/// The shell that runs commands: bash where there is one, else `sh`. On Windows it is
+/// PowerShell (7 when installed, else the built-in Windows PowerShell). Git for Windows' bash
+/// cannot run there: its MSYS runtime needs global named objects that an AppContainer may not
+/// create. `VMAX_SHELL` picks another (`cmd.exe`, or a bash for unsandboxed use).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Shell {
     Posix(PathBuf),
+    PowerShell(PathBuf),
     Cmd(PathBuf),
 }
+
+/// Run before every PowerShell command: no progress bars (which Windows PowerShell writes to a
+/// redirected stderr as CLIXML) and UTF-8 output.
+const PS_PRELUDE: &str = "$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8\n";
+/// Run after: PowerShell exits 0 even when the last command failed, unless told otherwise.
+const PS_EPILOGUE: &str =
+    "\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }";
 
 impl Shell {
     pub fn detect() -> Shell {
         static SHELL: OnceLock<Shell> = OnceLock::new();
-        SHELL
-            .get_or_init(|| {
-                if cfg!(windows) {
-                    if let Some(b) = std::env::var_os("VMAX_SHELL").map(PathBuf::from) {
-                        if b.is_file() {
-                            let name = b
-                                .file_stem()
-                                .map(|n| n.to_string_lossy().to_ascii_lowercase());
-                            return if name.as_deref() == Some("cmd") {
-                                Shell::Cmd(b)
-                            } else {
-                                Shell::Posix(b)
-                            };
-                        }
-                    }
-                    if let Some(b) = git_bash() {
-                        return Shell::Posix(b);
-                    }
-                    let sys = std::env::var_os("SystemRoot")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-                    return Shell::Cmd(sys.join("System32").join("cmd.exe"));
-                }
-                if Path::new("/bin/bash").exists() {
-                    Shell::Posix("/bin/bash".into())
-                } else {
-                    Shell::Posix("/bin/sh".into())
-                }
-            })
-            .clone()
+        SHELL.get_or_init(Shell::find).clone()
+    }
+
+    fn find() -> Shell {
+        if !cfg!(windows) {
+            return if Path::new("/bin/bash").exists() {
+                Shell::Posix("/bin/bash".into())
+            } else {
+                Shell::Posix("/bin/sh".into())
+            };
+        }
+        if let Some(b) = std::env::var_os("VMAX_SHELL").map(PathBuf::from) {
+            let b = if b.is_file() {
+                Some(b)
+            } else {
+                which(&b.to_string_lossy())
+            };
+            if let Some(b) = b {
+                let name = b
+                    .file_stem()
+                    .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                return match name.as_str() {
+                    "cmd" => Shell::Cmd(b),
+                    "pwsh" | "powershell" => Shell::PowerShell(b),
+                    _ => Shell::Posix(b),
+                };
+            }
+        }
+        let sys = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        if let Some(p) = which("pwsh.exe") {
+            return Shell::PowerShell(p);
+        }
+        let ps = sys
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if ps.is_file() {
+            return Shell::PowerShell(ps);
+        }
+        Shell::Cmd(sys.join("System32").join("cmd.exe"))
     }
 
     pub fn path(&self) -> &Path {
         match self {
-            Shell::Posix(p) | Shell::Cmd(p) => p,
+            Shell::Posix(p) | Shell::PowerShell(p) | Shell::Cmd(p) => p,
         }
     }
 
@@ -184,46 +208,59 @@ impl Shell {
     /// The argv that runs `command`. For `cmd.exe` the command is one raw argument that
     /// [`command`] passes through unquoted, since cmd does not follow the usual quoting rules.
     pub fn argv(&self, command: &str) -> Vec<String> {
+        let p = self.path().to_string_lossy().to_string();
         match self {
-            Shell::Posix(p) => vec![
-                p.to_string_lossy().to_string(),
-                "-c".into(),
-                command.to_string(),
+            Shell::Posix(_) => vec![p, "-c".into(), command.to_string()],
+            Shell::PowerShell(_) => vec![
+                p,
+                "-NoLogo".into(),
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-ExecutionPolicy".into(),
+                "Bypass".into(),
+                "-Command".into(),
+                format!("{PS_PRELUDE}{command}{PS_EPILOGUE}"),
             ],
-            Shell::Cmd(p) => vec![
-                p.to_string_lossy().to_string(),
-                format!("/D /S /C \"{command}\""),
-            ],
+            Shell::Cmd(_) => vec![p, format!("/D /S /C \"{command}\"")],
+        }
+    }
+
+    /// A command line that runs `argv` as the shell's last act (used for language servers).
+    pub fn exec_line(&self, argv: &[String]) -> String {
+        match self {
+            Shell::Posix(_) => format!(
+                "exec {}",
+                argv.iter()
+                    .map(|a| shell_quote(a))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+            Shell::PowerShell(_) => format!(
+                "& {}",
+                argv.iter()
+                    .map(|a| format!("'{}'", a.replace('\'', "''")))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+            Shell::Cmd(_) => argv
+                .iter()
+                .map(|a| windows_quote(a))
+                .collect::<Vec<_>>()
+                .join(" "),
         }
     }
 
     /// A short name for the system prompt.
     pub fn describe(&self) -> &'static str {
         match self {
-            Shell::Posix(_) if cfg!(windows) => "bash (Git for Windows)",
+            Shell::Posix(_) if cfg!(windows) => "bash (Windows)",
             Shell::Posix(_) => "bash",
+            Shell::PowerShell(_) => {
+                "PowerShell (Windows; write PowerShell, not bash: Get-ChildItem, Select-String, $env:NAME, `;` between commands)"
+            }
             Shell::Cmd(_) => "cmd.exe (Windows; use cmd syntax, not bash)",
         }
     }
-}
-
-/// Git for Windows' bash. `C:\Windows\System32\bash.exe` is the WSL launcher, which would run
-/// the command in a Linux VM outside the sandbox, so it is never used.
-fn git_bash() -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = vec![];
-    for var in ["ProgramFiles", "ProgramW6432", "LOCALAPPDATA"] {
-        if let Some(d) = std::env::var_os(var).map(PathBuf::from) {
-            candidates.push(d.join("Git").join("bin").join("bash.exe"));
-            candidates.push(d.join("Programs").join("Git").join("bin").join("bash.exe"));
-        }
-    }
-    // Next to git.exe on PATH (…\Git\cmd\git.exe → …\Git\bin\bash.exe).
-    if let Some(git) = which("git.exe") {
-        if let Some(root) = git.parent().and_then(|p| p.parent()) {
-            candidates.push(root.join("bin").join("bash.exe"));
-        }
-    }
-    candidates.into_iter().find(|p| p.is_file())
 }
 
 /// A process ready to start from an argv made by [`wrap`] or [`Shell::argv`]. Use this rather
@@ -370,6 +407,13 @@ pub fn wrap(
             Ok((a, kind))
         }
         SandboxKind::AppContainer => {
+            if shell.is_posix() {
+                bail!(
+                    "{} cannot run inside the Windows sandbox (its MSYS runtime needs global \
+                     objects an AppContainer may not create). Unset VMAX_SHELL to use PowerShell.",
+                    shell.path().display()
+                );
+            }
             let spec =
                 WinSpec::build(command, &shell, cwd, roots, &writable, cfg, home.as_deref())?;
             let exe = std::env::current_exe()?;
@@ -484,23 +528,17 @@ impl WinSpec {
             .collect();
         readable.sort();
         readable.dedup();
-        let (program, command_line) = match shell {
-            Shell::Posix(p) => (
-                p.clone(),
-                [p.to_string_lossy().as_ref(), "-c", command]
-                    .iter()
-                    .map(|a| windows_quote(a))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            ),
-            Shell::Cmd(p) => (
-                p.clone(),
-                format!(
-                    "{} /D /S /C \"{command}\"",
-                    windows_quote(&p.to_string_lossy())
-                ),
-            ),
+        let argv = shell.argv(command);
+        let command_line = match shell {
+            // cmd's argument is passed through as written (see `command`).
+            Shell::Cmd(_) => format!("{} {}", windows_quote(&argv[0]), argv[1]),
+            _ => argv
+                .iter()
+                .map(|a| windows_quote(a))
+                .collect::<Vec<_>>()
+                .join(" "),
         };
+        let program = shell.path().to_path_buf();
         Ok(WinSpec {
             profile,
             program,
@@ -640,6 +678,34 @@ mod spec_tests {
         assert_eq!(WinSpec::decode(&sa.encode()).unwrap(), sa);
         assert_eq!(sa.command_line, r#"bash -c "echo hi""#);
         assert!(!sa.network);
+    }
+
+    #[test]
+    fn powershell_reports_failure_and_quotes_its_command() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = SandboxSettings::default();
+        let sh = Shell::PowerShell(r"C:\Program Files\PowerShell\7\pwsh.exe".into());
+        let argv = sh.argv("git status");
+        assert_eq!(argv[argv.len() - 2], "-Command");
+        let script = argv.last().unwrap();
+        assert!(script.contains("\ngit status\n"), "{script}");
+        assert!(script.contains("exit $LASTEXITCODE"), "{script}");
+        let s = WinSpec::build(r#"echo "a b""#, &sh, d.path(), &[], &[], &cfg, None).unwrap();
+        assert!(
+            s.command_line
+                .starts_with(r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo"#),
+            "{}",
+            s.command_line
+        );
+        assert!(
+            s.command_line.contains(r#"echo \"a b\""#),
+            "{}",
+            s.command_line
+        );
+        assert_eq!(
+            sh.exec_line(&["C:\\x y\\ls.exe".into(), "it's".into()]),
+            r"& 'C:\x y\ls.exe' 'it''s'"
+        );
     }
 
     #[test]
