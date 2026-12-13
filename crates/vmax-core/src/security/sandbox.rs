@@ -139,9 +139,12 @@ pub enum Shell {
     Cmd(PathBuf),
 }
 
-/// Run before every PowerShell command: no progress bars (which Windows PowerShell writes to a
-/// redirected stderr as CLIXML) and UTF-8 output.
-const PS_PRELUDE: &str = "$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8\n";
+/// Run before every PowerShell command:
+/// * start in the process's working folder: inside the sandbox PowerShell cannot read the
+///   folders above it to check its start location, and silently falls back to `C:\`;
+/// * no progress bars (Windows PowerShell writes them to a redirected stderr as CLIXML), no
+///   colour codes in errors (PowerShell 7), UTF-8 output.
+const PS_PRELUDE: &str = "Set-Location -LiteralPath ([Environment]::CurrentDirectory); $ProgressPreference='SilentlyContinue'; if ($PSStyle) { $PSStyle.OutputRendering='PlainText' }; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8\n";
 /// Run after: PowerShell exits 0 even when the last command failed, unless told otherwise.
 const PS_EPILOGUE: &str =
     "\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }";
