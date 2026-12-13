@@ -146,7 +146,7 @@ pub enum Shell {
 ///   the working folder (`Work:`) needs no access above it;
 /// * no progress bars (Windows PowerShell writes them to a redirected stderr as CLIXML), no
 ///   colour codes in errors (PowerShell 7), UTF-8 output.
-const PS_PRELUDE: &str = "try { Set-Location -LiteralPath ([Environment]::CurrentDirectory) -ErrorAction Stop } catch { $null = New-PSDrive -Name Work -PSProvider FileSystem -Root ([Environment]::CurrentDirectory) -Scope Global -ErrorAction Stop; Set-Location W:\\; $Error.Clear() }; $ProgressPreference='SilentlyContinue'; if ($PSStyle) { $PSStyle.OutputRendering='PlainText' }; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8\n";
+const PS_PRELUDE: &str = "try { Set-Location -LiteralPath ([Environment]::CurrentDirectory) -ErrorAction Stop } catch { $null = New-PSDrive -Name Work -PSProvider FileSystem -Root ([Environment]::CurrentDirectory) -Scope Global -ErrorAction Stop; Set-Location Work:\\; $Error.Clear() }; $ProgressPreference='SilentlyContinue'; if ($PSStyle) { $PSStyle.OutputRendering='PlainText' }; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8\n";
 /// Run after: PowerShell exits 0 even when the last command failed, unless told otherwise.
 const PS_EPILOGUE: &str =
     "\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }";
