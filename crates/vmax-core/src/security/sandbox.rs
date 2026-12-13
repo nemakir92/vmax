@@ -505,7 +505,9 @@ impl WinSpec {
             profile,
             program,
             command_line,
-            cwd: cwd.to_path_buf(),
+            // The full, resolved path: a short 8.3 name (C:\Users\RUNNER~1\…) makes programs such
+            // as PowerShell list the parent folders to expand it, which the container may not.
+            cwd: canon(cwd),
             workspace,
             writable,
             readable,
