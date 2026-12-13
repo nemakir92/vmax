@@ -173,15 +173,20 @@ impl Server {
             .map(|a| crate::security::sandbox::shell_quote(a))
             .collect::<Vec<_>>()
             .join(" ");
-        let (argv, _) = crate::security::sandbox::wrap(
-            &format!("exec {cmdline}"),
-            root,
-            roots,
-            &settings.sandbox,
-            no_sandbox,
-        )?;
-        let mut child = tokio::process::Command::new(&argv[0])
-            .args(&argv[1..])
+        // `exec` replaces the shell with the server, so killing the child kills the server.
+        // cmd.exe has no exec; the job object (Windows sandbox) or kill_on_drop covers it.
+        let line = if crate::security::sandbox::Shell::detect().is_posix() {
+            format!("exec {cmdline}")
+        } else {
+            command
+                .iter()
+                .map(|a| crate::security::sandbox::windows_quote(a))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let (argv, _) =
+            crate::security::sandbox::wrap(&line, root, roots, &settings.sandbox, no_sandbox)?;
+        let mut child = tokio::process::Command::from(crate::security::sandbox::command(&argv))
             .current_dir(root)
             .env_clear()
             .envs(crate::security::secrets::scrubbed_env(

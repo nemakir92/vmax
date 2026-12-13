@@ -382,7 +382,7 @@ pub async fn build(opts: RuntimeOptions) -> Result<Runtime> {
         && sandbox_kind == SandboxKind::None
         && !opts.dangerously_skip_sandbox
     {
-        bail!("bypass mode requires a working OS sandbox (bubblewrap on Linux, sandbox-exec on macOS). Pass --dangerously-skip-sandbox only inside a disposable container/VM.");
+        bail!("bypass mode requires a working OS sandbox (bubblewrap on Linux, sandbox-exec on macOS, AppContainer on Windows). Pass --dangerously-skip-sandbox only inside a disposable container/VM.");
     }
     // The sandbox can be installed yet fail for this machine's layout; say so up front instead of
     // letting every shell command fail with a bwrap error.

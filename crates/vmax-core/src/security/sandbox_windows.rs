@@ -1,0 +1,703 @@
+//! The Windows sandbox: runs one shell command inside an AppContainer, inside a Job Object.
+//!
+//! This code runs in the helper process (`vmax __sandbox-exec <spec>`), never in the agent's
+//! own process. For each command it:
+//!
+//! 1. Opens the AppContainer profile for this set of workspace roots, creating it the first
+//!    time. Every project gets its own container identity (SID), so access granted to one
+//!    project's folder never carries over to another.
+//! 2. Makes sure the container may write to the workspace roots and caches, and read the
+//!    configured toolchain folders and the folders on `PATH`, by adding an access entry for the
+//!    container's SID to those folders' ACLs. The entry is added once and kept, since
+//!    rewriting the ACL of a large tree on every command would be slow.
+//! 3. Adds an explicit *deny* entry for the container on every credential folder and on V-max's
+//!    home whenever the container could otherwise reach it (for example a workspace that holds
+//!    `~/.ssh`). Explicit deny entries win over inherited grants.
+//! 4. Starts the shell suspended in the AppContainer. The network capabilities are granted
+//!    only when `sandbox.network` is on, so by default the command has no network.
+//! 5. Puts it in a Job Object that kills the whole process tree when the helper exits (or is
+//!    killed on a timeout or interrupt), and denies clipboard, desktop and other UI access.
+//! 6. Waits, and returns the command's exit code.
+//!
+//! An AppContainer can read only what is granted to it or to "ALL APPLICATION PACKAGES"
+//! (Windows and Program Files, by default). The user profile and every other user's files are
+//! out of reach, and it cannot write anywhere it was not granted.
+
+use anyhow::{bail, Context, Result};
+use std::ffi::OsStr;
+use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+
+use windows_sys::core::{PCWSTR, PWSTR};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, LocalFree, SetHandleInformation, ERROR_SUCCESS, HANDLE, HANDLE_FLAG_INHERIT,
+    INVALID_HANDLE_VALUE, WAIT_FAILED,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, GetEffectiveRightsFromAclW, GetNamedSecurityInfoW, SetEntriesInAclW,
+    SetNamedSecurityInfoW, ACCESS_MODE, DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS,
+    NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+};
+use windows_sys::Win32::Security::Isolation::{
+    CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName, GetAppContainerFolderPath,
+};
+use windows_sys::Win32::Security::{
+    CreateWellKnownSid, FreeSid, WinBuiltinAnyPackageSid, WinCapabilityInternetClientServerSid,
+    WinCapabilityInternetClientSid, WinCapabilityPrivateNetworkClientServerSid, ACL,
+    DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES,
+    SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    WELL_KNOWN_SID_TYPE,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_ALL_ACCESS, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE,
+};
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::Console::{
+    GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicUIRestrictions,
+    JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_BASIC_UI_RESTRICTIONS,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_UILIMIT_DESKTOP,
+    JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
+    JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES, JOB_OBJECT_UILIMIT_READCLIPBOARD,
+    JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+    InitializeProcThreadAttributeList, ResumeThread, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+    EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW,
+};
+
+use super::sandbox::WinSpec;
+
+/// SE_GROUP_ENABLED: a capability SID that is in effect.
+const SE_GROUP_ENABLED: u32 = 4;
+
+/// HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS).
+const HR_ALREADY_EXISTS: i32 = 0x800700B7_u32 as i32;
+
+/// What the container may do in a writable folder. Not WRITE_DAC or WRITE_OWNER: the command
+/// must not be able to change who else can reach the files.
+const WRITE_MASK: u32 =
+    FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE | FILE_DELETE_CHILD;
+const READ_MASK: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+
+/// Run the spec's command in the sandbox and return its exit code.
+pub fn run(spec: &WinSpec) -> Result<i32> {
+    let sid = ContainerSid::open(&spec.profile)?;
+    let any_package = WellKnownSid::new(WinBuiltinAnyPackageSid)?;
+
+    for w in &spec.writable {
+        grant(w, sid.0, any_package.ptr(), WRITE_MASK).with_context(|| {
+            format!("could not give the sandbox write access to {}", w.display())
+        })?;
+    }
+    for r in &spec.readable {
+        // Best effort: folders such as Program Files are usually readable already and cannot
+        // be changed without administrator rights.
+        let _ = grant(r, sid.0, any_package.ptr(), READ_MASK);
+    }
+    for h in &spec.hidden {
+        deny(h, sid.0, any_package.ptr())
+            .with_context(|| format!("could not hide {} from the sandbox", h.display()))?;
+    }
+
+    // A private temp folder: the container's own folder under %LOCALAPPDATA%\Packages.
+    if let Some(dir) = sid.folder() {
+        let tmp = dir.join("Temp");
+        let _ = std::fs::create_dir_all(&tmp);
+        std::env::set_var("TEMP", &tmp);
+        std::env::set_var("TMP", &tmp);
+    }
+    std::env::set_var("VMAX_SANDBOX", "appcontainer");
+
+    let mut caps: Vec<WellKnownSid> = vec![];
+    if spec.network {
+        for t in [
+            WinCapabilityInternetClientSid,
+            WinCapabilityInternetClientServerSid,
+            WinCapabilityPrivateNetworkClientServerSid,
+        ] {
+            caps.push(WellKnownSid::new(t)?);
+        }
+    }
+    let job = Job::new()?;
+    let code = spawn_and_wait(spec, sid.0, &mut caps, &job)?;
+    drop(job); // kills anything the command left running
+    Ok(code)
+}
+
+fn wide(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(Some(0)).collect()
+}
+
+/// `\\?\C:\x` → `C:\x`. cmd.exe refuses to start in a verbatim path. UNC forms are kept.
+fn plain_path(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
+        _ => p.to_path_buf(),
+    }
+}
+
+fn last_error() -> std::io::Error {
+    std::io::Error::last_os_error()
+}
+
+/// The AppContainer's SID, freed with `FreeSid`.
+struct ContainerSid(PSID);
+
+impl ContainerSid {
+    fn open(name: &str) -> Result<Self> {
+        let n = wide(OsStr::new(name));
+        let display = wide(OsStr::new("V-max sandbox"));
+        let mut sid: PSID = null_mut();
+        // SAFETY: all strings are NUL-terminated and outlive the call; `sid` receives a SID
+        // the API allocates and that we free in `Drop`.
+        let hr = unsafe {
+            CreateAppContainerProfile(
+                n.as_ptr(),
+                display.as_ptr(),
+                display.as_ptr(),
+                null(),
+                0,
+                &mut sid,
+            )
+        };
+        if hr == HR_ALREADY_EXISTS {
+            // SAFETY: as above.
+            let hr = unsafe { DeriveAppContainerSidFromAppContainerName(n.as_ptr(), &mut sid) };
+            if hr < 0 {
+                bail!("could not open the AppContainer profile {name} (0x{hr:08x})");
+            }
+        } else if hr < 0 {
+            bail!("could not create the AppContainer profile {name} (0x{hr:08x})");
+        }
+        Ok(Self(sid))
+    }
+
+    /// `%LOCALAPPDATA%\Packages\<profile>\AC`, the only folder the container owns.
+    fn folder(&self) -> Option<PathBuf> {
+        let mut s: PWSTR = null_mut();
+        // SAFETY: `self.0` is a valid SID; the string is freed with LocalFree.
+        if unsafe { ConvertSidToStringSidW(self.0, &mut s) } == 0 {
+            return None;
+        }
+        let mut path: PWSTR = null_mut();
+        // SAFETY: `s` is a NUL-terminated SID string; `path` is freed with CoTaskMemFree.
+        let hr = unsafe { GetAppContainerFolderPath(s, &mut path) };
+        unsafe { LocalFree(s as _) };
+        if hr < 0 || path.is_null() {
+            return None;
+        }
+        // SAFETY: `path` is a NUL-terminated wide string owned by us until freed.
+        let out = unsafe {
+            let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+            let os = std::ffi::OsString::from_wide(std::slice::from_raw_parts(path, len));
+            CoTaskMemFree(path as _);
+            PathBuf::from(os)
+        };
+        Some(out)
+    }
+}
+
+impl Drop for ContainerSid {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: allocated by CreateAppContainerProfile / DeriveAppContainerSid…
+            unsafe { FreeSid(self.0) };
+        }
+    }
+}
+
+/// A well-known SID in a buffer we own.
+struct WellKnownSid(Vec<u8>);
+
+impl WellKnownSid {
+    fn new(kind: WELL_KNOWN_SID_TYPE) -> Result<Self> {
+        let mut buf = vec![0u8; SECURITY_MAX_SID_SIZE as usize];
+        let mut n = buf.len() as u32;
+        // SAFETY: `buf` is SECURITY_MAX_SID_SIZE bytes, the most any SID needs.
+        if unsafe { CreateWellKnownSid(kind, null_mut(), buf.as_mut_ptr() as PSID, &mut n) } == 0 {
+            bail!("CreateWellKnownSid({kind}) failed: {}", last_error());
+        }
+        Ok(Self(buf))
+    }
+    fn ptr(&self) -> PSID {
+        self.0.as_ptr() as PSID
+    }
+}
+
+fn trustee(sid: PSID) -> TRUSTEE_W {
+    TRUSTEE_W {
+        pMultipleTrustee: null_mut(),
+        MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+        TrusteeForm: TRUSTEE_IS_SID,
+        TrusteeType: TRUSTEE_IS_UNKNOWN,
+        ptstrName: sid as PWSTR,
+    }
+}
+
+/// A file or folder's DACL, freed with LocalFree.
+struct Dacl {
+    acl: *mut ACL,
+    sd: PSECURITY_DESCRIPTOR,
+}
+
+impl Dacl {
+    fn read(path: &[u16]) -> Result<Self> {
+        let mut acl: *mut ACL = null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: `path` is NUL-terminated; outputs are owned by `sd`, freed in Drop.
+        let err = unsafe {
+            GetNamedSecurityInfoW(
+                path.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut acl,
+                null_mut(),
+                &mut sd,
+            )
+        };
+        if err != ERROR_SUCCESS {
+            bail!("{}", std::io::Error::from_raw_os_error(err as i32));
+        }
+        Ok(Self { acl, sd })
+    }
+
+    /// The rights `sid` gets from this DACL alone (not through groups). A NULL DACL allows
+    /// everything.
+    fn rights(&self, sid: PSID) -> u32 {
+        if self.acl.is_null() {
+            return u32::MAX;
+        }
+        let t = trustee(sid);
+        let mut r = 0u32;
+        // SAFETY: `acl` belongs to `sd`, alive for `self`; `t` points at a valid SID.
+        let err = unsafe { GetEffectiveRightsFromAclW(self.acl, &t, &mut r) };
+        if err == ERROR_SUCCESS {
+            r
+        } else {
+            0
+        }
+    }
+
+    fn add(&self, path: &[u16], sid: PSID, mask: u32, mode: ACCESS_MODE, dir: bool) -> Result<()> {
+        let ea = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: mask,
+            grfAccessMode: mode,
+            grfInheritance: if dir {
+                SUB_CONTAINERS_AND_OBJECTS_INHERIT
+            } else {
+                NO_INHERITANCE
+            },
+            Trustee: trustee(sid),
+        };
+        let mut new: *mut ACL = null_mut();
+        // SAFETY: `ea` is valid for the call; `new` is allocated by the API, freed below.
+        let err = unsafe { SetEntriesInAclW(1, &ea, self.acl, &mut new) };
+        if err != ERROR_SUCCESS {
+            bail!("{}", std::io::Error::from_raw_os_error(err as i32));
+        }
+        // SAFETY: `path` is NUL-terminated and `new` a valid ACL from SetEntriesInAclW.
+        let err = unsafe {
+            SetNamedSecurityInfoW(
+                path.as_ptr() as PCWSTR,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                new,
+                null(),
+            )
+        };
+        unsafe { LocalFree(new as _) };
+        if err != ERROR_SUCCESS {
+            bail!("{}", std::io::Error::from_raw_os_error(err as i32));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Dacl {
+    fn drop(&mut self) {
+        if !self.sd.is_null() {
+            // SAFETY: allocated by GetNamedSecurityInfoW.
+            unsafe { LocalFree(self.sd as _) };
+        }
+    }
+}
+
+/// Give the container `mask` on `path` (and, for a folder, everything below it), unless it
+/// already has it.
+fn grant(path: &Path, sid: PSID, any_package: PSID, mask: u32) -> Result<()> {
+    let w = wide(path.as_os_str());
+    let dacl = Dacl::read(&w)?;
+    if dacl.rights(sid) & mask == mask || dacl.rights(any_package) & mask == mask {
+        return Ok(());
+    }
+    dacl.add(&w, sid, mask, GRANT_ACCESS, path.is_dir())
+}
+
+/// Deny the container all access to `path` if it could reach it in any way.
+fn deny(path: &Path, sid: PSID, any_package: PSID) -> Result<()> {
+    let w = wide(path.as_os_str());
+    let dacl = Dacl::read(&w)?;
+    if dacl.rights(sid) & FILE_ALL_ACCESS == 0 && dacl.rights(any_package) & FILE_ALL_ACCESS == 0 {
+        return Ok(());
+    }
+    dacl.add(&w, sid, FILE_ALL_ACCESS, DENY_ACCESS, path.is_dir())
+}
+
+/// A Job Object that kills its processes when closed and blocks UI access.
+struct Job(HANDLE);
+
+impl Job {
+    fn new() -> Result<Self> {
+        // SAFETY: plain object creation; the handle is closed in Drop.
+        let h = unsafe { CreateJobObjectW(null(), null()) };
+        if h.is_null() {
+            bail!("CreateJobObject failed: {}", last_error());
+        }
+        let job = Self(h);
+        // SAFETY: zeroed is a valid initial value for these plain C structs.
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+        limits.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+        // SAFETY: the struct and its size match the information class.
+        if unsafe {
+            SetInformationJobObject(
+                h,
+                JobObjectExtendedLimitInformation,
+                &limits as *const _ as _,
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        } == 0
+        {
+            bail!("could not set job limits: {}", last_error());
+        }
+        let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+            // No clipboard, no other processes' windows, no desktop switching, no logoff or
+            // system-wide settings.
+            UIRestrictionsClass: JOB_OBJECT_UILIMIT_DESKTOP
+                | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+                | JOB_OBJECT_UILIMIT_EXITWINDOWS
+                | JOB_OBJECT_UILIMIT_GLOBALATOMS
+                | JOB_OBJECT_UILIMIT_HANDLES
+                | JOB_OBJECT_UILIMIT_READCLIPBOARD
+                | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+                | JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+        };
+        // SAFETY: as above.
+        if unsafe {
+            SetInformationJobObject(
+                h,
+                JobObjectBasicUIRestrictions,
+                &ui as *const _ as _,
+                size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
+            )
+        } == 0
+        {
+            bail!("could not set job UI limits: {}", last_error());
+        }
+        Ok(job)
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // SAFETY: we own the handle. Closing the last handle kills the job's processes.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// A PROC_THREAD_ATTRIBUTE_LIST in a pointer-aligned buffer.
+struct AttrList(Vec<usize>);
+
+impl AttrList {
+    fn new(count: u32) -> Result<Self> {
+        let mut size = 0usize;
+        // SAFETY: the first call only reports the size needed (and fails by design).
+        unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size) };
+        let mut buf = vec![0usize; size.div_ceil(size_of::<usize>())];
+        // SAFETY: `buf` is at least `size` bytes and pointer-aligned.
+        if unsafe { InitializeProcThreadAttributeList(buf.as_mut_ptr() as _, count, 0, &mut size) }
+            == 0
+        {
+            bail!("InitializeProcThreadAttributeList failed: {}", last_error());
+        }
+        Ok(Self(buf))
+    }
+    fn ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.0.as_mut_ptr() as _
+    }
+    /// # Safety
+    /// `value` must stay valid until the process is created.
+    unsafe fn set(
+        &mut self,
+        attr: u32,
+        value: *const core::ffi::c_void,
+        size: usize,
+    ) -> Result<()> {
+        if UpdateProcThreadAttribute(
+            self.ptr(),
+            0,
+            attr as usize,
+            value,
+            size,
+            null_mut(),
+            null(),
+        ) == 0
+        {
+            bail!("UpdateProcThreadAttribute failed: {}", last_error());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AttrList {
+    fn drop(&mut self) {
+        // SAFETY: initialised in `new`.
+        unsafe { DeleteProcThreadAttributeList(self.ptr()) };
+    }
+}
+
+fn spawn_and_wait(spec: &WinSpec, sid: PSID, caps: &mut [WellKnownSid], job: &Job) -> Result<i32> {
+    let mut cap_attrs: Vec<SID_AND_ATTRIBUTES> = caps
+        .iter_mut()
+        .map(|c| SID_AND_ATTRIBUTES {
+            Sid: c.0.as_mut_ptr() as PSID,
+            Attributes: SE_GROUP_ENABLED,
+        })
+        .collect();
+    let sec = SECURITY_CAPABILITIES {
+        AppContainerSid: sid,
+        Capabilities: if cap_attrs.is_empty() {
+            null_mut()
+        } else {
+            cap_attrs.as_mut_ptr()
+        },
+        CapabilityCount: cap_attrs.len() as u32,
+        Reserved: 0,
+    };
+
+    // Pass our own stdin/stdout/stderr (pipes from the parent) through, and nothing else.
+    let mut handles: Vec<HANDLE> = vec![];
+    let mut std_h = [null_mut(); 3];
+    for (i, which) in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+        .into_iter()
+        .enumerate()
+    {
+        // SAFETY: GetStdHandle has no preconditions.
+        let h = unsafe { GetStdHandle(which) };
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            continue;
+        }
+        std_h[i] = h;
+        // SAFETY: `h` is one of our valid standard handles.
+        if !handles.contains(&h)
+            && unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } != 0
+        {
+            handles.push(h);
+        }
+    }
+
+    let mut attrs = AttrList::new(2)?;
+    // SAFETY: `sec`, the capability SIDs it points to and `handles` all live until after
+    // CreateProcessW below.
+    unsafe {
+        attrs.set(
+            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+            &sec as *const _ as _,
+            size_of::<SECURITY_CAPABILITIES>(),
+        )?;
+        if !handles.is_empty() {
+            attrs.set(
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                handles.as_ptr() as _,
+                handles.len() * size_of::<HANDLE>(),
+            )?;
+        }
+    }
+
+    // SAFETY: zeroed is a valid initial value for STARTUPINFOEXW.
+    let mut si: STARTUPINFOEXW = unsafe { zeroed() };
+    si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = std_h[0];
+    si.StartupInfo.hStdOutput = std_h[1];
+    si.StartupInfo.hStdError = std_h[2];
+    si.lpAttributeList = attrs.ptr();
+
+    let app = wide(spec.program.as_os_str());
+    let mut cmdline = wide(OsStr::new(&spec.command_line));
+    let cwd = wide(plain_path(&spec.cwd).as_os_str());
+    // SAFETY: zeroed is a valid PROCESS_INFORMATION to be filled in.
+    let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
+    // SAFETY: every pointer is valid and NUL-terminated where required; `cmdline` is mutable
+    // as CreateProcessW requires; the attribute list was initialised above.
+    let ok = unsafe {
+        CreateProcessW(
+            app.as_ptr(),
+            cmdline.as_mut_ptr(),
+            null(),
+            null(),
+            if handles.is_empty() { 0 } else { 1 },
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+            null(),
+            cwd.as_ptr(),
+            &si.StartupInfo,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        bail!(
+            "could not start {} in the sandbox: {}",
+            spec.program.display(),
+            last_error()
+        );
+    }
+    // SAFETY: `pi` holds handles we now own; the process is suspended until ResumeThread, so
+    // it cannot run (or start children) before it is in the job.
+    unsafe {
+        if AssignProcessToJobObject(job.0, pi.hProcess) == 0 {
+            let e = last_error();
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            bail!("could not put the command in a job object: {e}");
+        }
+        ResumeThread(pi.hThread);
+        CloseHandle(pi.hThread);
+        let w = WaitForSingleObject(pi.hProcess, INFINITE);
+        let mut code = 1u32;
+        let got = GetExitCodeProcess(pi.hProcess, &mut code);
+        CloseHandle(pi.hProcess);
+        if w == WAIT_FAILED || got == 0 {
+            bail!("lost track of the sandboxed command: {}", last_error());
+        }
+        Ok(code as i32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! These run on a real Windows machine (the `windows` CI job). They start real commands in
+    //! the AppContainer and check what it can and cannot reach.
+    use super::*;
+    use crate::config::SandboxSettings;
+    use crate::security::sandbox::{Shell, WinSpec};
+
+    fn cmd() -> Shell {
+        let sys = std::env::var_os("SystemRoot").unwrap();
+        Shell::Cmd(PathBuf::from(sys).join("System32").join("cmd.exe"))
+    }
+
+    fn spec_in(ws: &Path, command: &str, network: bool, home: Option<&Path>) -> WinSpec {
+        let cfg = SandboxSettings {
+            network,
+            ..Default::default()
+        };
+        WinSpec::build(
+            command,
+            &cmd(),
+            ws,
+            &[ws.to_path_buf()],
+            &[ws.to_path_buf()],
+            &cfg,
+            home,
+        )
+    }
+
+    #[test]
+    fn exit_codes_come_back() {
+        let ws = tempfile::tempdir().unwrap();
+        assert_eq!(run(&spec_in(ws.path(), "exit 0", false, None)).unwrap(), 0);
+        assert_eq!(run(&spec_in(ws.path(), "exit 7", false, None)).unwrap(), 7);
+    }
+
+    #[test]
+    fn workspace_is_writable() {
+        let ws = tempfile::tempdir().unwrap();
+        let code = run(&spec_in(ws.path(), "echo hi> made.txt", false, None)).unwrap();
+        assert_eq!(code, 0);
+        assert!(ws.path().join("made.txt").exists());
+    }
+
+    #[test]
+    fn outside_the_workspace_is_not_writable() {
+        let ws = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let target = other.path().join("escaped.txt");
+        let c = format!("echo hi> \"{}\"", plain_path(&target).display());
+        let code = run(&spec_in(ws.path(), &c, false, None)).unwrap();
+        assert_ne!(code, 0);
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn another_projects_container_cannot_write_here() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        // Project A's container gets its grant…
+        assert_eq!(run(&spec_in(a.path(), "exit 0", false, None)).unwrap(), 0);
+        // …which does not let project B's container write into A.
+        let target = a.path().join("from_b.txt");
+        let c = format!("echo hi> \"{}\"", plain_path(&target).display());
+        assert_ne!(run(&spec_in(b.path(), &c, false, None)).unwrap(), 0);
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn credential_folders_inside_the_workspace_are_denied() {
+        // A "home" that is also the workspace: the worst case, where the grant on the
+        // workspace would otherwise reach .ssh.
+        let home = tempfile::tempdir().unwrap();
+        let ssh = home.path().join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::write(ssh.join("id_rsa"), "SECRET").unwrap();
+        let ws = home.path().to_path_buf();
+        let c = format!("type \"{}\"", plain_path(&ssh.join("id_rsa")).display());
+        let code = run(&spec_in(&ws, &c, false, Some(home.path()))).unwrap();
+        assert_ne!(code, 0, "the container read a hidden credential file");
+        let c = format!("echo x> \"{}\"", plain_path(&ssh.join("new")).display());
+        assert_ne!(run(&spec_in(&ws, &c, false, Some(home.path()))).unwrap(), 0);
+        assert!(!ssh.join("new").exists());
+    }
+
+    #[test]
+    fn user_profile_is_not_readable() {
+        let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
+            return;
+        };
+        let probe = profile.join("vmax-sandbox-probe.txt");
+        if std::fs::write(&probe, "SECRET").is_err() {
+            return;
+        }
+        let ws = tempfile::tempdir().unwrap();
+        let c = format!("type \"{}\"", probe.display());
+        let code = run(&spec_in(ws.path(), &c, false, None)).unwrap();
+        let _ = std::fs::remove_file(&probe);
+        assert_ne!(code, 0, "the container read a file in the user profile");
+    }
+
+    #[test]
+    fn network_is_off_unless_enabled() {
+        let ws = tempfile::tempdir().unwrap();
+        // PowerShell ships with Windows and can make a TCP connection without extra tools.
+        let ps = "powershell -NoProfile -Command \"try { (New-Object Net.Sockets.TcpClient).Connect('github.com', 443); exit 0 } catch { exit 3 }\"";
+        assert_eq!(run(&spec_in(ws.path(), ps, false, None)).unwrap(), 3);
+        // With network on, the same connection works (CI runners have internet access).
+        assert_eq!(run(&spec_in(ws.path(), ps, true, None)).unwrap(), 0);
+    }
+}

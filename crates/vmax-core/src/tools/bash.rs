@@ -65,9 +65,8 @@ impl Tool for BashTool {
         if kind == SandboxKind::None && !ctx.no_sandbox && !WARNED.swap(true, Ordering::SeqCst) {
             ctx.notice("No OS sandbox available (install bubblewrap on Linux); shell commands run unsandboxed, guarded by permissions only.");
         }
-        let mut cmd = tokio::process::Command::new(&argv[0]);
-        cmd.args(&argv[1..])
-            .current_dir(&ctx.cwd)
+        let mut cmd = tokio::process::Command::from(sandbox::command(&argv));
+        cmd.current_dir(&ctx.cwd)
             .env_clear()
             .envs(scrubbed_env(&ctx.settings.env.passthrough))
             .env("VMAX_AGENT", "1")

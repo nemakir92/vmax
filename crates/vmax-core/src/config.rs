@@ -84,6 +84,11 @@ pub struct SandboxSettings {
     /// Extra writable paths inside the sandbox (build caches etc.). `~` is expanded.
     #[serde(default = "default_writable")]
     pub writable_paths: Vec<String>,
+    /// Extra paths sandboxed commands may read. Only used on Windows, where the AppContainer
+    /// sandbox cannot read the user profile unless granted (Linux and macOS sandboxes keep the
+    /// whole filesystem readable apart from credential folders). `~` is expanded.
+    #[serde(default = "default_readable")]
+    pub readable_paths: Vec<String>,
 }
 
 fn default_writable() -> Vec<String> {
@@ -100,12 +105,29 @@ fn default_writable() -> Vec<String> {
     .collect()
 }
 
+fn default_readable() -> Vec<String> {
+    [
+        "~/.gitconfig",
+        "~/.cargo",
+        "~/.rustup",
+        "~/go",
+        "~/.dotnet",
+        "~/scoop",
+        "~/AppData/Local/Programs",
+        "~/AppData/Roaming/npm",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
 impl Default for SandboxSettings {
     fn default() -> Self {
         Self {
             mode: SandboxMode::Auto,
             network: false,
             writable_paths: default_writable(),
+            readable_paths: default_readable(),
         }
     }
 }

@@ -20,6 +20,22 @@ jobs:
       - name: VS Code extension
         run: cd editors/vscode && npm ci --no-audit --no-fund && npm run compile && npm test
 
+  windows:
+    # The AppContainer sandbox can only be tested on a real Windows machine.
+    runs-on: windows-latest
+    env:
+      VMAX_NO_KEYCHAIN: "1"
+      VMAX_NO_UPDATE_CHECK: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Sandbox unit tests (real AppContainer)
+        run: cargo test -p vmax-core --lib security::sandbox -- --test-threads=1
+      - name: Sandbox end-to-end tests
+        run: |
+          cargo build -p vmax
+          python python/tests/test_windows_sandbox.py -v
+
   supply-chain:
     runs-on: ubuntu-latest
     steps:

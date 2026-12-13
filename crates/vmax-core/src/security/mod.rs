@@ -10,4 +10,6 @@ pub mod commands;
 pub mod paths;
 pub mod permissions;
 pub mod sandbox;
+#[cfg(windows)]
+pub mod sandbox_windows;
 pub mod secrets;
