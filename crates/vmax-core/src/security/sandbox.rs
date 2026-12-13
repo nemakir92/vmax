@@ -140,11 +140,13 @@ pub enum Shell {
 }
 
 /// Run before every PowerShell command:
-/// * start in the process's working folder: inside the sandbox PowerShell cannot read the
-///   folders above it to check its start location, and silently falls back to `C:\`;
+/// * start in the process's working folder. PowerShell reads every folder above a location to
+///   check it, and inside the sandbox it may not read `C:\Users`, so for a project under the
+///   user profile it falls back to `C:\` and `Set-Location` fails. A PowerShell drive rooted at
+///   the working folder (`Work:`) needs no access above it;
 /// * no progress bars (Windows PowerShell writes them to a redirected stderr as CLIXML), no
 ///   colour codes in errors (PowerShell 7), UTF-8 output.
-const PS_PRELUDE: &str = "Set-Location -LiteralPath ([Environment]::CurrentDirectory); $ProgressPreference='SilentlyContinue'; if ($PSStyle) { $PSStyle.OutputRendering='PlainText' }; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8\n";
+const PS_PRELUDE: &str = "try { Set-Location -LiteralPath ([Environment]::CurrentDirectory) -ErrorAction Stop } catch { $null = New-PSDrive -Name Work -PSProvider FileSystem -Root ([Environment]::CurrentDirectory) -Scope Global -ErrorAction Stop; Set-Location W:\\; $Error.Clear() }; $ProgressPreference='SilentlyContinue'; if ($PSStyle) { $PSStyle.OutputRendering='PlainText' }; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8\n";
 /// Run after: PowerShell exits 0 even when the last command failed, unless told otherwise.
 const PS_EPILOGUE: &str =
     "\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }";

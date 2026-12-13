@@ -788,6 +788,45 @@ mod tests {
         assert_eq!(count().0, before, "a second command added entries again");
     }
 
+    /// PowerShell in a project under the user profile (the test's temp folder is there).
+    #[test]
+    fn powershell_works_in_a_folder_under_the_profile() {
+        let ws = tempfile::tempdir().unwrap();
+        let ps = [
+            which_ps("pwsh.exe"),
+            std::env::var_os("SystemRoot")
+                .map(|r| PathBuf::from(r).join(r"System32\WindowsPowerShell\v1.0\powershell.exe")),
+        ];
+        for exe in ps.into_iter().flatten().filter(|p| p.is_file()) {
+            let sh = Shell::PowerShell(exe.clone());
+            let cfg = SandboxSettings::default();
+            let ws_p = ws.path().to_path_buf();
+            let spec = |c: &str| {
+                WinSpec::build(c, &sh, &ws_p, &[ws_p.clone()], &[ws_p.clone()], &cfg, None).unwrap()
+            };
+            let _ = std::fs::remove_file(ws.path().join("ps.txt"));
+            let code = run(&spec("Set-Content ps.txt hello; Get-Location")).unwrap();
+            assert_eq!(code, 0, "{}", exe.display());
+            assert_eq!(
+                std::fs::read_to_string(ws.path().join("ps.txt"))
+                    .unwrap()
+                    .trim(),
+                "hello",
+                "{}",
+                exe.display()
+            );
+            // A failing command gives a non-zero exit code.
+            assert_ne!(run(&spec("Get-Content missing.txt")).unwrap(), 0);
+            assert_eq!(run(&spec("cmd /c exit 5")).unwrap(), 5);
+        }
+    }
+
+    fn which_ps(name: &str) -> Option<PathBuf> {
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|d| d.join(name))
+            .find(|p| p.is_file())
+    }
+
     #[test]
     fn workspace_is_writable() {
         let ws = tempfile::tempdir().unwrap();
