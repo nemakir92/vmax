@@ -3,6 +3,23 @@
 All notable changes. Versions follow [semantic versioning](https://semver.org); before 1.0, minor
 versions may change behaviour.
 
+## 0.22.0
+**V-max Server: API v1 (Project K, step 3)**
+- `/api/v1`: projects, agent sessions (start, message, interrupt, approve), live events as
+  server-sent events, usage, and the organisation's administration (members, invites, teams,
+  provider keys, policy, audit log). See [docs/api.md](docs/api.md).
+- API keys (`vk_…`) for programs: made in Settings → API keys, shown once, with scopes `read`,
+  `run` and `admin` and an optional expiry. A key acts as the member who made it and never has
+  more rights than their role; disabling them revokes their keys. Keys can't make keys. Admins see
+  and revoke every key on the admin page.
+- Conventions: errors as `{"error": {"code", "message"}}`; paged lists with `next_cursor`;
+  `Idempotency-Key` on session starts; 120 requests a minute per credential with `RateLimit-*`
+  headers. The OpenAPI 3.1 description at `/api/v1/openapi.json` is generated from the server's
+  route table.
+- The web app's projects and conversations, and the admin page's members, invites, teams,
+  projects, keys, settings and activity log, now use API v1. The older `/api/...` routes remain
+  for this release.
+
 ## 0.21.0
 **V-max Server: projects, teams, viewers and several organisations (Project K, step 2)**
 - Projects are records: every folder in someone's workspace is a project they own, private at

@@ -12,6 +12,7 @@
 //! * `users/<id>/work` — the person's projects; `users/<id>/home` — their V-max home in the sandbox
 //! * `policy.json` — the organisation policy given to every sandbox (read-only inside)
 
+mod api;
 pub mod crypto;
 pub mod db;
 pub mod egress;

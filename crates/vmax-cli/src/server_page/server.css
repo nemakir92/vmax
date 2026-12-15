@@ -154,3 +154,6 @@ td input.budget { width: 120px; }
 #pwbox { margin-top: 18px; }
 #pwbox summary { cursor: pointer; font-size: 13px; }
 .cli-code { font-family: var(--vscode-editor-font-family); font-size: 26px; letter-spacing: .12em; text-align: center; background: var(--bg3); border-radius: 8px; padding: 10px; }
+
+/* A secret shown once (an API key): wrap anywhere, select in one go. */
+code.secret { word-break: break-all; user-select: all; }

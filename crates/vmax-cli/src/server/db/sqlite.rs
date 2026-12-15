@@ -6,8 +6,8 @@
 //! then moved into one organisation in a single transaction.
 
 use super::{
-    new_id, now, team_name, title_from, valid_username, Account, Call, Invite, MemberPatch, Org,
-    OrgScope, Project, ProjectPatch, SealedKey, Store, Team, User,
+    new_id, now, team_name, title_from, valid_username, Account, ApiKey, Call, Invite, MemberPatch,
+    Org, OrgScope, Project, ProjectPatch, SealedKey, Store, Team, User,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// The schema version this build writes.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 pub(crate) const V1: &str = r#"
 CREATE TABLE IF NOT EXISTS organisations (
@@ -163,6 +163,23 @@ CREATE TABLE IF NOT EXISTS projects (
 );
 "#;
 
+/// API keys (K3).
+const V3: &str = r#"
+CREATE TABLE IF NOT EXISTS api_keys (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL DEFAULT '',
+  prefix TEXT NOT NULL,
+  hash TEXT NOT NULL UNIQUE,
+  scopes TEXT NOT NULL,
+  created INTEGER NOT NULL,
+  expires INTEGER,
+  last_used INTEGER
+);
+CREATE INDEX IF NOT EXISTS api_keys_org ON api_keys(org_id, user_id);
+"#;
+
 /// Tables that existed before organisations.
 const LEGACY_TABLES: [&str; 8] = [
     "users",
@@ -250,6 +267,23 @@ fn project_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
         repo_url: r.get(6)?,
         default_branch: r.get(7)?,
         created: r.get(8)?,
+    })
+}
+
+const API_KEY: &str = "SELECT k.id, k.user_id, u.username, k.name, k.prefix, k.scopes, k.created, \
+                       k.expires, k.last_used FROM api_keys k JOIN users u ON u.id = k.user_id";
+
+fn api_key_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApiKey> {
+    Ok(ApiKey {
+        id: r.get(0)?,
+        user_id: r.get(1)?,
+        username: r.get(2)?,
+        name: r.get(3)?,
+        prefix: r.get(4)?,
+        scopes: r.get(5)?,
+        created: r.get(6)?,
+        expires: r.get(7)?,
+        last_used: r.get(8)?,
     })
 }
 
@@ -408,7 +442,7 @@ impl Sqlite {
             version = 1;
         }
         // Numbered steps, each in its own transaction.
-        for (v, sql) in [(1, V1), (2, V2)] {
+        for (v, sql) in [(1, V1), (2, V2), (3, V3)] {
             if version < v {
                 let tx = c.transaction()?;
                 tx.execute_batch(sql)?;
@@ -786,6 +820,10 @@ impl Store for Sqlite {
             if !a {
                 tx.execute(
                     "DELETE FROM web_sessions WHERE org_id=?1 AND user_id=?2",
+                    params![s.id(), id],
+                )?;
+                tx.execute(
+                    "DELETE FROM api_keys WHERE org_id=?1 AND user_id=?2",
                     params![s.id(), id],
                 )?;
                 tx.execute(
@@ -1518,6 +1556,81 @@ impl Store for Sqlite {
                 )
             },
         )
+    }
+
+    // ── API keys ──
+
+    fn create_api_key(
+        &self,
+        s: &OrgScope,
+        user: i64,
+        name: &str,
+        prefix: &str,
+        hash: &str,
+        scopes: &str,
+        expires: Option<i64>,
+    ) -> Result<String> {
+        let id = new_id();
+        let n = self.c().execute(
+            "INSERT INTO api_keys(id, org_id, user_id, name, prefix, hash, scopes, created, expires) \
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 WHERE EXISTS \
+               (SELECT 1 FROM memberships WHERE org_id=?2 AND user_id=?3)",
+            params![id, s.id(), user, name, prefix, hash, scopes, now(), expires],
+        )?;
+        if n == 0 {
+            bail!("no such member");
+        }
+        Ok(id)
+    }
+
+    fn api_keys(&self, s: &OrgScope, user: Option<i64>) -> Result<Vec<ApiKey>> {
+        let c = self.c();
+        let mut st = c.prepare(&format!(
+            "{API_KEY} WHERE k.org_id=?1 AND (?2 IS NULL OR k.user_id=?2) ORDER BY k.created DESC, k.id"
+        ))?;
+        let v = st
+            .query_map(params![s.id(), user], api_key_from)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
+    }
+
+    fn drop_api_key(&self, s: &OrgScope, id: &str, user: Option<i64>) -> Result<bool> {
+        Ok(self.c().execute(
+            "DELETE FROM api_keys WHERE org_id=?1 AND id=?2 AND (?3 IS NULL OR user_id=?3)",
+            params![s.id(), id, user],
+        )? > 0)
+    }
+
+    fn api_key_user(&self, hash: &str) -> Option<(User, ApiKey)> {
+        let c = self.c();
+        let key = c
+            .query_row(
+                &format!("{API_KEY} WHERE k.hash=?1 AND (k.expires IS NULL OR k.expires > ?2)"),
+                params![hash, now()],
+                api_key_from,
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        let org: String = c
+            .query_row("SELECT org_id FROM api_keys WHERE id=?1", [&key.id], |r| {
+                r.get(0)
+            })
+            .ok()?;
+        let user = c
+            .query_row(
+                &format!("{MEMBER} WHERE m.org_id=?1 AND m.user_id=?2 AND m.active=1"),
+                params![org, key.user_id],
+                member_from,
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        let _ = c.execute(
+            "UPDATE api_keys SET last_used=?1 WHERE id=?2 AND (last_used IS NULL OR last_used < ?1 - 60)",
+            params![now(), key.id],
+        );
+        Some((user, key))
     }
 
     // ── audit log ──

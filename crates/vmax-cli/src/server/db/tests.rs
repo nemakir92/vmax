@@ -344,6 +344,17 @@ fn two_orgs(db: &Db) {
     );
     assert_eq!(db.key(&a, 0, "openai").unwrap().unwrap().ct, b"secret-a");
 
+    // API keys.
+    let ka = db
+        .create_api_key(&a, ana, "a-key", "vk_a", "hash-a-key", "read", None)
+        .unwrap();
+    assert!(db.api_keys(&b, None).unwrap().iter().all(|k| k.id != ka));
+    assert!(!db.drop_api_key(&b, &ka, None).unwrap());
+    assert!(db
+        .create_api_key(&b, ana, "x", "vk_b", "hash-b-x", "read", None)
+        .is_err());
+    assert_eq!(db.api_key_user("hash-a-key").unwrap().0.org, a);
+
     // Operator lookups.
     assert_eq!(db.org_by_slug("beta").unwrap(), Some(b.clone()));
     assert!(db.org_by_slug("nope").unwrap().is_none());
@@ -489,8 +500,56 @@ fn data_keys(db: &Db) {
     db.drop_key(&a, 0, "new").unwrap();
 }
 
+/// API keys act as their member while that member is active and the key unexpired.
+fn api_keys(db: &Db) {
+    let a = db.home_org().unwrap();
+    let kim = db.create_user(&a, "kim", "", "member", "h", "org").unwrap();
+    let id = db
+        .create_api_key(&a, kim, "ci", "vk_abcd1234", "hash-kim", "read run", None)
+        .unwrap();
+    assert!(db
+        .create_api_key(&a, 999_999, "x", "vk_x", "hash-x", "read", None)
+        .is_err());
+    let (u, k) = db.api_key_user("hash-kim").unwrap();
+    assert_eq!(
+        (u.id, k.id.as_str(), k.scopes.as_str(), &u.org),
+        (kim, id.as_str(), "read run", &a)
+    );
+    assert!(db.api_key_user("nope").is_none());
+    assert_eq!(db.api_keys(&a, Some(kim)).unwrap()[0].name, "ci");
+    assert!(db.api_keys(&a, None).unwrap().iter().any(|k| k.id == id));
+    // Expired keys don't work.
+    db.create_api_key(
+        &a,
+        kim,
+        "old",
+        "vk_old",
+        "hash-old",
+        "read",
+        Some(now() - 1),
+    )
+    .unwrap();
+    assert!(db.api_key_user("hash-old").is_none());
+    // Only the owner's own key can be revoked through their user id.
+    assert!(!db.drop_api_key(&a, &id, Some(kim + 1)).unwrap());
+    assert!(db.drop_api_key(&a, &id, Some(kim)).unwrap());
+    assert!(db.api_key_user("hash-kim").is_none());
+    // Disabling a member revokes their keys.
+    db.create_api_key(&a, kim, "ci2", "vk_2", "hash-kim2", "read", None)
+        .unwrap();
+    db.update_user(&a, kim, &patch(json!({"active": false})))
+        .unwrap();
+    assert!(db.api_key_user("hash-kim2").is_none());
+    assert!(db
+        .api_keys(&a, Some(kim))
+        .unwrap()
+        .iter()
+        .all(|k| k.name != "ci2"));
+}
+
 pub(crate) fn suite(db: &Db) {
     one_org(db);
+    api_keys(db);
     projects_and_teams(db);
     data_keys(db);
     two_orgs(db);
@@ -504,7 +563,7 @@ fn sqlite_store() {
     // Reopening is a no-op.
     drop(db);
     let db = sqlite::Sqlite::open(&d.path().join("t.db")).unwrap();
-    assert_eq!(db.user_count().unwrap(), 9);
+    assert_eq!(db.user_count().unwrap(), 10);
 }
 
 #[test]
@@ -532,6 +591,7 @@ fn postgres_store() {
     assert_eq!(db.count_as(&beta, "teams").unwrap(), 1);
     assert_eq!(db.count_as(&beta, "team_members").unwrap(), 0);
     assert_eq!(db.count_as(&beta, "projects").unwrap(), 0);
+    assert_eq!(db.count_as(&beta, "api_keys").unwrap(), 0);
     assert!(db.count_as(&a, "projects").unwrap() >= 2);
     assert_eq!(db.count_as(&beta, "ledger").unwrap(), 0);
     assert_eq!(db.count_as(&beta, "conversations").unwrap(), 0);
@@ -542,7 +602,7 @@ fn postgres_store() {
     // Opening again runs no migration twice.
     drop(db);
     let db = postgres::Postgres::open(&url).unwrap();
-    assert_eq!(db.user_count().unwrap(), 9);
+    assert_eq!(db.user_count().unwrap(), 10);
 }
 
 #[test]

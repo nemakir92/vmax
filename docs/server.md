@@ -233,6 +233,12 @@ server with the firewall from the AWS setup (`deploy/aws/files/vmax-firewall`, n
 the sandboxes' cgroup), programs in sandboxes can't go around the proxy; the admin page shows
 whether this is enforced.
 
+## API
+
+Programs, CI jobs and SDKs use the server through API v1 (`/api/v1`), with API keys people make
+in Settings → API keys. See [the API guide](api.md); every server describes it at
+`/api/v1/openapi.json`.
+
 ## What admins control
 
 **People.** Invite (one-time sign-up link, 3 days), change role, disable (signs them out and stops

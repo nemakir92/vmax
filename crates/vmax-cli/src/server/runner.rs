@@ -387,6 +387,11 @@ impl Runner {
         }
     }
 
+    /// An unanswered approval, plan or confirmation request.
+    pub fn pending_request(&self, request: &str) -> Option<Value> {
+        self.pending.lock().unwrap().get(request).cloned()
+    }
+
     pub fn stop(&self) {
         let _ = self
             .stdin
@@ -947,6 +952,69 @@ fn user_cgroup(base: &Path, user: i64, sb: &SandboxCfg) -> Result<PathBuf> {
     }
     let _ = std::fs::write(d.join("cpu.weight"), "100");
     Ok(d)
+}
+
+/// A client of a runner on the server itself (API v1): its own connection, like a browser tab,
+/// going through the same allowlist and rewrites.
+pub struct Client {
+    runner: Arc<Runner>,
+    conn: u64,
+    rx: mpsc::UnboundedReceiver<Value>,
+    next: u64,
+}
+
+impl Client {
+    pub fn attach(runner: Arc<Runner>) -> Client {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let conn = runner.attach(tx);
+        Client {
+            runner,
+            conn,
+            rx,
+            next: 1,
+        }
+    }
+
+    /// One request; other messages that arrive meanwhile are dropped.
+    pub async fn call(
+        &mut self,
+        method: &str,
+        params: Value,
+        db: &Db,
+        policy: &Policy,
+        wait: std::time::Duration,
+    ) -> Result<Value> {
+        let id = format!("api-{}", self.next);
+        self.next += 1;
+        let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        self.runner
+            .handle_client(self.conn, &msg.to_string(), db, policy);
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let m = tokio::time::timeout_at(deadline, self.rx.recv())
+                .await
+                .map_err(|_| anyhow!("the session did not answer in time"))?
+                .ok_or_else(|| anyhow!("the session stopped"))?;
+            if m["id"] != json!(id) {
+                continue;
+            }
+            if let Some(e) = m.get("error") {
+                bail!("{}", e["message"].as_str().unwrap_or("request failed"));
+            }
+            return Ok(m["result"].clone());
+        }
+    }
+
+    /// The next message from the runner (notifications and answers to this client).
+    pub async fn next_message(&mut self) -> Option<Value> {
+        self.rx.recv().await
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.runner.detach(self.conn);
+    }
 }
 
 #[cfg(test)]

@@ -16,7 +16,7 @@
     });
     if (r.status === 401) { location.href = "/login"; throw new Error("signed out"); }
     const d = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(d.error || "HTTP " + r.status);
+    if (!r.ok) throw new Error((d.error && d.error.message) || d.error || "HTTP " + r.status);
     return d;
   }
   function h(tag, attrs, ...kids) {
@@ -451,6 +451,41 @@
           h("button", { class: "btn ghost small", onclick: async () => { await api("DELETE", "/api/me/terminals/" + t.id); settings(); } }, "Revoke"))) : null);
     }).catch(() => {});
 
+    // API keys for programs (API v1): made here, shown once.
+    const keyBox = h("div", {});
+    parts.push(h("h3", {}, "API keys"), keyBox);
+    const scopes = ["read"].concat(me.can_run ? ["run"] : [], me.admin ? ["admin"] : []);
+    const showKeys = (made) => api("GET", "/api/v1/api-keys").then((r) => {
+      const name = h("input", { placeholder: "What it is for", maxlength: "80", "aria-label": "Key name" });
+      const boxes = scopes.map((s) => { const c = h("input", { type: "checkbox", value: s }); c.checked = s !== "admin"; return h("label", { class: "check" }, c, s); });
+      const days = h("select", { "aria-label": "Expires" }, h("option", { value: "30" }, "30 days"), h("option", { value: "90" }, "90 days"),
+        h("option", { value: "365" }, "1 year"), h("option", { value: "" }, "never"));
+      days.value = "90";
+      const msg = h("span", { class: "err" });
+      const make = h("button", { class: "btn small", onclick: async () => {
+        msg.textContent = "";
+        try {
+          const k = await api("POST", "/api/v1/api-keys", { name: name.value.trim(),
+            scopes: boxes.map((l) => l.querySelector("input")).filter((c) => c.checked).map((c) => c.value),
+            expires_days: days.value ? Number(days.value) : null });
+          showKeys(k);
+        } catch (e) { msg.textContent = e.message; }
+      } }, "Create key");
+      put(keyBox,
+        h("p", { class: "muted note" }, "For scripts, CI and SDKs using the V-max Server API. A key acts as you, within its scopes. See /api/v1/openapi.json."),
+        made ? h("div", { class: "panel" }, h("p", {}, h("b", {}, "Copy this key now: it is shown only once.")),
+          h("p", {}, h("code", { class: "secret" }, made.key)),
+          h("button", { class: "btn small", onclick: async () => {
+            try { await navigator.clipboard.writeText(made.key); toast("Key copied"); } catch (e) { toast("Select the key and copy it"); }
+          } }, "Copy")) : null,
+        r.data.map((k) => h("div", { class: "row note" },
+          h("span", {}, k.name), h("code", {}, k.prefix + "…"), h("span", { class: "muted note-inline" }, k.scopes.join(", ") +
+            (k.expires ? " · expires " + new Date(k.expires * 1000).toLocaleDateString() : "") + " · last used " + (k.last_used ? ago(k.last_used) + " ago" : "never")),
+          h("button", { class: "btn ghost small", onclick: async () => { await api("DELETE", "/api/v1/api-keys/" + k.id); showKeys(); } }, "Revoke"))),
+        h("div", { class: "row note" }, name, boxes, days, make), msg);
+    }).catch((e) => put(keyBox, h("p", { class: "err" }, e.message)));
+    showKeys();
+
     const cur = h("input", { type: "password", autocomplete: "current-password" });
     const nw = h("input", { type: "password", autocomplete: "new-password", minlength: "10" });
     const msg = h("div", { class: "err", role: "alert" });
@@ -486,17 +521,17 @@
     } else box.hidden = true;
   }
   async function loadProjects() {
-    const r = await api("GET", "/api/projects");
+    const r = await api("GET", "/api/v1/projects?limit=100");
     const sel = $("project");
-    const names = r.projects.map((p) => p.name);
+    const names = r.data.filter((p) => p.access === "owner").map((p) => p.name);
     if (project && !names.includes(project)) names.unshift(project);
     put(sel, h("option", { value: "" }, "Workspace (all projects)"), names.map((n) => h("option", { value: n }, n)));
     sel.value = project;
   }
   async function loadConvs() {
-    const r = await api("GET", "/api/conversations");
-    conversations = r.conversations;
-    for (const l of r.live || []) live.add(l);
+    const r = await api("GET", "/api/v1/sessions?limit=100");
+    conversations = r.data;
+    for (const c of conversations) if (c.live) live.add(c.id);
     renderConvs();
   }
   function renderConvs() {
@@ -513,7 +548,7 @@
         h("button", { class: "icon", title: "Rename", "aria-label": "Rename", onclick: (e) => { e.stopPropagation(); rename(c); } }, "✎"),
         h("button", { class: "icon", title: "Remove from list", "aria-label": "Remove from list", onclick: async (e) => {
           e.stopPropagation();
-          await api("DELETE", "/api/conversations/" + encodeURIComponent(c.id));
+          await api("DELETE", "/api/v1/sessions/" + encodeURIComponent(c.id));
           await loadConvs();
         } }, "✕")));
     put(box,
@@ -524,7 +559,7 @@
   }
   function rename(c) {
     const input = h("input", { value: c.title || "", maxlength: "120", "aria-label": "Title" });
-    const go = async () => { await api("PUT", "/api/conversations/" + encodeURIComponent(c.id), { title: input.value }); closeDialog(); await loadConvs(); };
+    const go = async () => { await api("PATCH", "/api/v1/sessions/" + encodeURIComponent(c.id), { title: input.value }); closeDialog(); await loadConvs(); };
     input.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
     dialog("Rename conversation", input, h("div", { class: "row note" }, h("button", { class: "btn", onclick: go }, "Save")));
   }
@@ -547,7 +582,7 @@
     const msg = h("div", { class: "err", role: "alert" });
     const go = async () => {
       try {
-        const r = await api("POST", "/api/projects", { name: input.value.trim() });
+        const r = await api("POST", "/api/v1/projects", { name: input.value.trim() });
         closeDialog();
         await loadProjects();
         setProject(r.name, true);

@@ -106,6 +106,7 @@ nav:
       - Pull request reviews: review.md
   - Teams:
       - V-max Server: server.md
+      - Server API: api.md
       - V-max Server on AWS: aws.md
       - Administration: admin.md
       - V-max Ops: ops.md

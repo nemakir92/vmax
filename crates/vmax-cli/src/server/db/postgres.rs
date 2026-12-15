@@ -16,8 +16,8 @@
 
 use super::{
     new_id, now, sqlite::check_setting_key, sqlite::check_slug, sqlite::org_name, team_name,
-    title_from, valid_id, valid_username, Account, Call, Invite, MemberPatch, Org, OrgScope,
-    Project, ProjectPatch, SealedKey, Store, Team, User,
+    title_from, valid_id, valid_username, Account, ApiKey, Call, Invite, MemberPatch, Org,
+    OrgScope, Project, ProjectPatch, SealedKey, Store, Team, User,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
@@ -30,7 +30,7 @@ use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, Config, Row};
 
 /// Numbered migrations; each runs once, in order, in its own transaction.
-const MIGRATIONS: [(i32, &str); 2] = [(1, V1), (2, V2)];
+const MIGRATIONS: [(i32, &str); 3] = [(1, V1), (2, V2), (3, V3)];
 
 /// Tables whose rows belong to one organisation (row-level security on `org_id`).
 const ORG_TABLES: [&str; 8] = [
@@ -186,6 +186,23 @@ CREATE TABLE projects (
 );
 "#;
 
+/// API keys (K3).
+const V3: &str = r#"
+CREATE TABLE api_keys (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL DEFAULT '',
+  prefix TEXT NOT NULL,
+  hash TEXT NOT NULL UNIQUE,
+  scopes TEXT NOT NULL,
+  created BIGINT NOT NULL,
+  expires BIGINT,
+  last_used BIGINT
+);
+CREATE INDEX api_keys_org ON api_keys(org_id, user_id);
+"#;
+
 /// Tables added by each migration that need row-level security on `org_id`.
 const V2_ORG_TABLES: [&str; 3] = ["teams", "team_members", "projects"];
 
@@ -214,6 +231,23 @@ fn project_from(r: &Row) -> Project {
         repo_url: r.get(6),
         default_branch: r.get(7),
         created: r.get(8),
+    }
+}
+
+const API_KEY: &str = "SELECT k.id, k.user_id, u.username, k.name, k.prefix, k.scopes, k.created, \
+                       k.expires, k.last_used FROM api_keys k JOIN users u ON u.id = k.user_id";
+
+fn api_key_from(r: &Row) -> ApiKey {
+    ApiKey {
+        id: r.get(0),
+        user_id: r.get(1),
+        username: r.get(2),
+        name: r.get(3),
+        prefix: r.get(4),
+        scopes: r.get(5),
+        created: r.get(6),
+        expires: r.get(7),
+        last_used: r.get(8),
     }
 }
 
@@ -481,6 +515,9 @@ impl Postgres {
                     for t in V2_ORG_TABLES {
                         c.batch_execute(&rls(t, "org_id")).await?;
                     }
+                }
+                if v == 3 {
+                    c.batch_execute(&rls("api_keys", "org_id")).await?;
                 }
                 c.execute(
                     "INSERT INTO vmax_schema(version, applied) VALUES($1, $2)",
@@ -852,6 +889,11 @@ impl Store for Postgres {
                 if !a {
                     c.execute(
                         "DELETE FROM web_sessions WHERE org_id=$1 AND user_id=$2",
+                        &[&s.id(), &id],
+                    )
+                    .await?;
+                    c.execute(
+                        "DELETE FROM api_keys WHERE org_id=$1 AND user_id=$2",
                         &[&s.id(), &id],
                     )
                     .await?;
@@ -1638,6 +1680,90 @@ impl Store for Postgres {
         )
     }
 
+    // ── API keys ──
+
+    fn create_api_key(
+        &self,
+        s: &OrgScope,
+        user: i64,
+        name: &str,
+        prefix: &str,
+        hash: &str,
+        scopes: &str,
+        expires: Option<i64>,
+    ) -> Result<String> {
+        let id = new_id();
+        let n = self.exec(
+            Mode::Org(s),
+            "INSERT INTO api_keys(id, org_id, user_id, name, prefix, hash, scopes, created, expires) \
+             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9 WHERE EXISTS \
+               (SELECT 1 FROM memberships WHERE org_id=$2 AND user_id=$3)",
+            &[&id, &s.id(), &user, &name, &prefix, &hash, &scopes, &now(), &expires],
+        )?;
+        if n == 0 {
+            bail!("no such member");
+        }
+        Ok(id)
+    }
+
+    fn api_keys(&self, s: &OrgScope, user: Option<i64>) -> Result<Vec<ApiKey>> {
+        self.run(Mode::Org(s), async |c| {
+            Ok(c.query(
+                &format!("{API_KEY} WHERE k.org_id=$1 AND ($2::BIGINT IS NULL OR k.user_id=$2) ORDER BY k.created DESC, k.id"),
+                &[&s.id(), &user],
+            )
+            .await?
+            .iter()
+            .map(api_key_from)
+            .collect())
+        })
+    }
+
+    fn drop_api_key(&self, s: &OrgScope, id: &str, user: Option<i64>) -> Result<bool> {
+        Ok(self.exec(
+            Mode::Org(s),
+            "DELETE FROM api_keys WHERE org_id=$1 AND id=$2 AND ($3::BIGINT IS NULL OR user_id=$3)",
+            &[&s.id(), &id, &user],
+        )? > 0)
+    }
+
+    fn api_key_user(&self, hash: &str) -> Option<(User, ApiKey)> {
+        self.run(Mode::Global, async |c| {
+            let Some(r) = c
+                .query_opt(
+                    &format!("{API_KEY} WHERE k.hash=$1 AND (k.expires IS NULL OR k.expires > $2)"),
+                    &[&hash, &now()],
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
+            let key = api_key_from(&r);
+            let org: String = c
+                .query_one("SELECT org_id FROM api_keys WHERE id=$1", &[&key.id])
+                .await?
+                .get(0);
+            let Some(u) = c
+                .query_opt(
+                    &format!("{MEMBER} WHERE m.org_id=$1 AND m.user_id=$2 AND m.active"),
+                    &[&org, &key.user_id],
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
+            c.execute(
+                "UPDATE api_keys SET last_used=$1::BIGINT WHERE id=$2 AND (last_used IS NULL OR last_used < $1::BIGINT - 60)",
+                &[&now(), &key.id],
+            )
+            .await?;
+            Ok(Some((member_from(&u), key)))
+        })
+        .map_err(|e| eprintln!("vmax server: checking an API key: {e:#}"))
+        .ok()
+        .flatten()
+    }
+
     // ── audit log ──
 
     fn log(&self, s: &OrgScope, actor: &str, action: &str, target: &str, detail: &str) {
@@ -1677,7 +1803,7 @@ impl Postgres {
             let (c, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls).await?;
             tokio::spawn(conn);
             c.batch_execute(
-                "DROP TABLE IF EXISTS vmax_schema, projects, team_members, teams, admin_log, cli_tokens, \
+                "DROP TABLE IF EXISTS vmax_schema, api_keys, projects, team_members, teams, admin_log, cli_tokens, \
                  conversations, ledger, keys, invites, web_sessions, memberships, users, organisations CASCADE",
             )
             .await?;

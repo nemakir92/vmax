@@ -48,7 +48,7 @@ const OPS_CSS: &str = include_str!("../ops_page/app.css");
 type St = State<Arc<AppState>>;
 type ApiResult = Result<Json<Value>, ApiError>;
 
-pub struct ApiError(StatusCode, String);
+pub struct ApiError(pub StatusCode, pub String);
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -202,6 +202,7 @@ pub fn router(st: Arc<AppState>) -> Router {
         )
         .route("/ws", get(ws))
         .merge(api)
+        .merge(super::api::router())
         .layer(middleware::from_fn_with_state(st.clone(), guard))
         // The gateway is for sandboxes only: no cookies, its own token, bigger bodies.
         .route(
@@ -276,7 +277,15 @@ fn origin_ok(st: &AppState, headers: &HeaderMap) -> bool {
 async fn guard(State(st): St, req: Request, next: Next) -> Response {
     let is_api = req.uri().path().starts_with("/api/");
     let unsafe_method = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-    if is_api && unsafe_method {
+    // API v1 calls with a bearer credential carry no cookie a browser could send for another
+    // site (browsers don't add Authorization headers by themselves), so they need no marker.
+    let bearer_v1 = req.uri().path().starts_with("/api/v1/")
+        && req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("Bearer "));
+    if is_api && unsafe_method && !bearer_v1 {
         let marked = req
             .headers()
             .get("x-vmax")
@@ -349,7 +358,7 @@ async fn origin_guard(State(st): St, req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-fn current(st: &AppState, headers: &HeaderMap) -> Option<User> {
+pub(super) fn current(st: &AppState, headers: &HeaderMap) -> Option<User> {
     let t = cookie_token(headers)?;
     st.touch();
     st.db
@@ -1295,7 +1304,7 @@ async fn change_password(
     Ok(([(header::SET_COOKIE, cookie)], Json(json!({"ok": true}))).into_response())
 }
 
-fn check_key(key: &str) -> Result<String, ApiError> {
+pub(super) fn check_key(key: &str) -> Result<String, ApiError> {
     let k = key.trim();
     if k.len() < 8 || k.len() > 512 || k.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(bad("that doesn't look like an API key"));
@@ -1351,7 +1360,7 @@ async fn drop_own_key(
 }
 
 /// Folder names in a person's workspace, with when each last changed (newest first).
-fn workspace_folders(st: &AppState, user: i64) -> Vec<(i64, String)> {
+pub(super) fn workspace_folders(st: &AppState, user: i64) -> Vec<(i64, String)> {
     let work = user_dirs(&st.data, user).work;
     let mut v: Vec<(i64, String)> = std::fs::read_dir(&work)
         .map(|rd| {
@@ -1375,7 +1384,7 @@ fn workspace_folders(st: &AppState, user: i64) -> Vec<(i64, String)> {
     v
 }
 
-fn project_json(p: &Project, modified: Option<i64>) -> Value {
+pub(super) fn project_json(p: &Project, modified: Option<i64>) -> Value {
     json!({"id": p.id, "name": p.name, "owner": p.owner_name, "visibility": p.visibility,
            "team_id": p.team_id, "repo_url": p.repo_url, "default_branch": p.default_branch,
            "created": p.created, "modified": modified})
@@ -1435,7 +1444,12 @@ async fn create_project(State(st): St, headers: HeaderMap, Json(b): Json<Value>)
 
 /// A project the caller may read: their own or shared with them. Anything else is "no such
 /// project", whether it exists or not. Admins also reach every project, to manage it.
-fn readable_project(st: &AppState, u: &User, id: &str, manage: bool) -> Result<Project, ApiError> {
+pub(super) fn readable_project(
+    st: &AppState,
+    u: &User,
+    id: &str,
+    manage: bool,
+) -> Result<Project, ApiError> {
     let p = st
         .db
         .project(&u.org, id)?
@@ -1569,7 +1583,13 @@ async fn files(
         return Err(bad("that project folder is a link"));
     }
     let query = q.get("q").cloned().unwrap_or_default().to_lowercase();
-    let items = tokio::task::spawn_blocking(move || {
+    Ok(Json(json!({"items": search_files(root, query).await})))
+}
+
+/// Up to 12 files under `root` whose paths match `query` (fuzzy), for @-mentions. Shared with
+/// API v1. Links are not followed.
+pub(super) async fn search_files(root: std::path::PathBuf, query: String) -> Vec<String> {
+    tokio::task::spawn_blocking(move || {
         let mut out: Vec<(usize, String)> = vec![];
         let walk = ignore::WalkBuilder::new(&root)
             .hidden(true)
@@ -1595,8 +1615,7 @@ async fn files(
         out.into_iter().take(12).map(|(_, r)| r).collect::<Vec<_>>()
     })
     .await
-    .unwrap_or_default();
-    Ok(Json(json!({"items": items})))
+    .unwrap_or_default()
 }
 
 /// Subsequence match; lower is better (gaps + length).
@@ -1800,6 +1819,11 @@ async fn admin_overview(State(st): St, headers: HeaderMap) -> ApiResult {
 
 async fn admin_invite(State(st): St, headers: HeaderMap, Json(b): Json<Value>) -> ApiResult {
     let a = need_admin(&st, &headers)?;
+    Ok(Json(invite_member(&st, &a, &b)?))
+}
+
+/// Invites someone (or, with single sign-on, lets their company account in). Shared with API v1.
+pub(super) fn invite_member(st: &AppState, a: &User, b: &Value) -> Result<Value, ApiError> {
     let username = b["username"].as_str().unwrap_or("").trim().to_lowercase();
     let role = b["role"].as_str().unwrap_or("member");
     if !matches!(role, "admin" | "member" | "viewer") {
@@ -1828,13 +1852,13 @@ async fn admin_invite(State(st): St, headers: HeaderMap, Json(b): Json<Value>) -
         st.db.create_user(&a.org, &username, "", role, "", &km)?;
         st.db
             .log(&a.org, &a.username, "user-added", &username, role);
-        return Ok(Json(
+        return Ok(
             json!({"added": true, "note": "They can now sign in with their company account."}),
-        ));
+        );
     }
     let l = make_link(&*st.db, &a.org, "invite", &username, role, None, a.id, 72)?;
     st.db.log(&a.org, &a.username, "invite", &username, role);
-    Ok(Json(json!({"link": st.link(&l), "expires_hours": 72})))
+    Ok(json!({"link": st.link(&l), "expires_hours": 72}))
 }
 
 async fn admin_revoke_invite(
@@ -1857,11 +1881,17 @@ async fn admin_update_user(
     Json(b): Json<Value>,
 ) -> ApiResult {
     let a = need_admin(&st, &headers)?;
+    update_member(&st, &a, id, &b)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// Changes a member's role, status, key mode, budget or name. Shared with API v1.
+pub(super) fn update_member(st: &AppState, a: &User, id: i64, b: &Value) -> Result<(), ApiError> {
     let u = st
         .db
         .user(&a.org, id)?
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such account".into()))?;
-    let patch = MemberPatch::parse(&b).map_err(|e| bad(e.to_string()))?;
+    let patch = MemberPatch::parse(b).map_err(|e| bad(e.to_string()))?;
     if patch.role.is_some() && u.is_owner() {
         return Err(bad("the owner's role can't be changed"));
     }
@@ -1890,7 +1920,7 @@ async fn admin_update_user(
         &u.username,
         &changes.join(" "),
     );
-    Ok(Json(json!({"ok": true})))
+    Ok(())
 }
 
 async fn admin_reset(State(st): St, headers: HeaderMap, Path(id): Path<i64>) -> ApiResult {
@@ -1936,6 +1966,17 @@ async fn admin_put_key(
     Json(b): Json<Value>,
 ) -> ApiResult {
     let a = need_admin(&st, &headers)?;
+    Ok(Json(set_org_key(&st, &a, &provider, &b)?))
+}
+
+/// Stores the organisation's key for a provider. Shared with API v1.
+pub(super) fn set_org_key(
+    st: &AppState,
+    a: &User,
+    provider: &str,
+    b: &Value,
+) -> Result<Value, ApiError> {
+    let provider = provider.to_string();
     if !st.cfg.providers.contains_key(&provider) {
         return Err(bad("unknown provider"));
     }
@@ -1956,7 +1997,7 @@ async fn admin_put_key(
         &provider,
         &crypto::hint(&k),
     );
-    Ok(Json(json!({"ok": true, "hint": crypto::hint(&k)})))
+    Ok(json!({"ok": true, "hint": crypto::hint(&k)}))
 }
 
 async fn admin_drop_key(
@@ -1975,6 +2016,15 @@ async fn admin_drop_key(
 
 async fn admin_settings(State(st): St, headers: HeaderMap, Json(b): Json<Value>) -> ApiResult {
     let a = need_admin(&st, &headers)?;
+    apply_settings(&st, &a, &b)?;
+    Ok(Json(
+        json!({"ok": true, "settings": st.runtime_settings(&a.org), "note": "policy changes apply when a person's session next starts"}),
+    ))
+}
+
+/// Checks and saves organisation settings (name, defaults, modes, models, internet, policy).
+/// Shared with API v1.
+pub(super) fn apply_settings(st: &AppState, a: &User, b: &Value) -> Result<(), ApiError> {
     const MODES: &[&str] = &["default", "accept-edits", "plan", "bypass"];
     if let Some(v) = b.get("org_name") {
         let n = v.as_str().ok_or_else(|| bad("org_name must be text"))?;
@@ -2075,9 +2125,7 @@ async fn admin_settings(State(st): St, headers: HeaderMap, Json(b): Json<Value>)
         .unwrap_or_default();
     st.db
         .log(&a.org, &a.username, "settings-changed", &keys.join(","), "");
-    Ok(Json(
-        json!({"ok": true, "settings": st.runtime_settings(&a.org), "note": "policy changes apply when a person's session next starts"}),
-    ))
+    Ok(())
 }
 
 async fn admin_stop_server(State(st): St, headers: HeaderMap) -> ApiResult {

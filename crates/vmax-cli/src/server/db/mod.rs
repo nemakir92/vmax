@@ -201,6 +201,22 @@ impl ProjectPatch {
     }
 }
 
+/// An API key for API v1. It acts as the member it belongs to, within its scopes. Only a hash of
+/// the key is stored; `prefix` is what people see.
+#[derive(Debug, Clone, Serialize)]
+pub struct ApiKey {
+    pub id: String,
+    pub user_id: i64,
+    pub username: String,
+    pub name: String,
+    pub prefix: String,
+    /// Some of "read", "run", "admin", space-separated.
+    pub scopes: String,
+    pub created: i64,
+    pub expires: Option<i64>,
+    pub last_used: Option<i64>,
+}
+
 /// A group of members, used to share projects.
 #[derive(Debug, Clone, Serialize)]
 pub struct Team {
@@ -511,6 +527,26 @@ pub trait Store: Send + Sync {
     fn delete_project(&self, s: &OrgScope, id: &str) -> Result<bool>;
     /// The conversations held in a project: [{id, title, user, created, updated}].
     fn project_conversations(&self, s: &OrgScope, project: &str) -> Result<Vec<Value>>;
+
+    // ── API keys ──
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_api_key(
+        &self,
+        s: &OrgScope,
+        user: i64,
+        name: &str,
+        prefix: &str,
+        hash: &str,
+        scopes: &str,
+        expires: Option<i64>,
+    ) -> Result<String>;
+    /// The organisation's keys, or one member's.
+    fn api_keys(&self, s: &OrgScope, user: Option<i64>) -> Result<Vec<ApiKey>>;
+    /// Revokes a key (only that member's when `user` is given). False if there is no such key.
+    fn drop_api_key(&self, s: &OrgScope, id: &str, user: Option<i64>) -> Result<bool>;
+    /// The active member and the unexpired key a presented key belongs to (and marks it used).
+    fn api_key_user(&self, hash: &str) -> Option<(User, ApiKey)>;
 
     // ── audit log ──
 
