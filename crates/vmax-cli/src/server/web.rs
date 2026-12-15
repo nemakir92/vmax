@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use super::db::{month_start, now, MemberPatch, User};
+use super::db::{month_start, now, MemberPatch, Project, ProjectPatch, User};
 use super::runner::{is_link, real_dir, user_dirs, valid_project, Policy};
 use super::{crypto, gateway, make_link, AppState};
 
@@ -60,6 +60,12 @@ impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
         ApiError(StatusCode::BAD_REQUEST, format!("{e:#}"))
     }
+}
+
+/// The same answer for an id that doesn't exist and one that belongs to another organisation or
+/// isn't shared with the caller, so ids can't be probed.
+fn not_found(what: &str) -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, format!("no such {what}"))
 }
 
 fn bad(msg: impl Into<String>) -> ApiError {
@@ -97,6 +103,10 @@ pub fn router(st: Arc<AppState>) -> Router {
             put(put_own_key).delete(drop_own_key),
         )
         .route("/api/projects", get(projects).post(create_project))
+        .route(
+            "/api/projects/{id}",
+            get(project_get).patch(project_patch).delete(project_delete),
+        )
         .route("/api/conversations", get(conversations))
         .route(
             "/api/conversations/{id}",
@@ -121,6 +131,12 @@ pub fn router(st: Arc<AppState>) -> Router {
             put(admin_put_key).delete(admin_drop_key),
         )
         .route("/api/admin/settings", put(admin_settings))
+        .route("/api/admin/teams", get(admin_teams).post(admin_create_team))
+        .route(
+            "/api/admin/teams/{id}",
+            axum::routing::patch(admin_update_team).delete(admin_delete_team),
+        )
+        .route("/api/admin/projects", get(admin_projects))
         .route("/api/admin/log", get(admin_log))
         .route("/api/admin/usage", get(admin_usage))
         .route("/api/admin/stop-server", post(admin_stop_server));
@@ -1018,6 +1034,9 @@ async fn cli_approve(State(st): St, headers: HeaderMap, Json(b): Json<Value>) ->
     let u = need_user(&st, &headers)?;
     let code = b["code"].as_str().unwrap_or("").to_uppercase();
     let allow = b["allow"].as_bool().unwrap_or(false);
+    if allow && !u.can_run() {
+        return Err(forbidden("viewers can't connect a terminal"));
+    }
     let mut m = st.cli_pending.lock().unwrap();
     let Some(p) = m
         .get_mut(&code)
@@ -1088,7 +1107,6 @@ async fn put_git(
     let token = check_key(b["token"].as_str().unwrap_or(""))?;
     let account = super::git::verify_token(&st.client, &h, &token).await?;
     let k = super::git::key_name(&h.host);
-    let (n, c) = st.vault.seal(u.id, &k, &token)?;
     let hint = format!(
         "{} {}",
         if account.is_empty() {
@@ -1098,7 +1116,7 @@ async fn put_git(
         },
         crypto::hint(&token)
     );
-    st.db.put_key(&u.org, u.id, &k, &n, &c, &hint)?;
+    super::keys::store(&*st.db, &st.vault, &u.org, u.id, &k, &token, &hint)?;
     st.db
         .log(&u.org, &u.username, "git-connected", &h.host, &hint);
     Ok(Json(json!({"ok": true, "hint": hint})))
@@ -1213,6 +1231,14 @@ async fn token_team_usage(State(st): St, headers: HeaderMap) -> ApiResult {
 async fn me(State(st): St, headers: HeaderMap) -> ApiResult {
     let u = need_user(&st, &headers)?;
     let rs = st.runtime_settings(&u.org);
+    let mine = st.db.teams_of(&u.org, u.id)?;
+    let teams: Vec<Value> = st
+        .db
+        .teams(&u.org)?
+        .into_iter()
+        .filter(|t| mine.contains(&t.id))
+        .map(|t| json!({"id": t.id, "name": t.name}))
+        .collect();
     let providers: Vec<Value> = st
         .cfg
         .providers
@@ -1223,6 +1249,8 @@ async fn me(State(st): St, headers: HeaderMap) -> ApiResult {
     Ok(Json(json!({
         "user": {"id": u.id, "username": u.username, "name": u.name, "role": u.role, "key_mode": u.key_mode},
         "org": st.db.org(&u.org).map(|o| json!({"name": o.name, "slug": o.slug})).unwrap_or(Value::Null),
+        "teams": teams,
+        "can_run": u.can_run(),
         "admin": u.is_admin(),
         "allowed_modes": rs.allowed_modes,
         "default_model": rs.default_model,
@@ -1289,9 +1317,15 @@ async fn put_own_key(
         return Err(bad("unknown provider"));
     }
     let k = check_key(b["key"].as_str().unwrap_or(""))?;
-    let (n, c) = st.vault.seal(u.id, &provider, &k)?;
-    st.db
-        .put_key(&u.org, u.id, &provider, &n, &c, &crypto::hint(&k))?;
+    super::keys::store(
+        &*st.db,
+        &st.vault,
+        &u.org,
+        u.id,
+        &provider,
+        &k,
+        &crypto::hint(&k),
+    )?;
     st.db.log(
         &u.org,
         &u.username,
@@ -1316,10 +1350,9 @@ async fn drop_own_key(
     Ok(Json(json!({"ok": gone})))
 }
 
-async fn projects(State(st): St, headers: HeaderMap) -> ApiResult {
-    let u = need_user(&st, &headers)?;
-    let work = user_dirs(&st.data, u.id).work;
-    let _ = std::fs::create_dir_all(&work);
+/// Folder names in a person's workspace, with when each last changed (newest first).
+fn workspace_folders(st: &AppState, user: i64) -> Vec<(i64, String)> {
+    let work = user_dirs(&st.data, user).work;
     let mut v: Vec<(i64, String)> = std::fs::read_dir(&work)
         .map(|rd| {
             rd.flatten()
@@ -1339,13 +1372,52 @@ async fn projects(State(st): St, headers: HeaderMap) -> ApiResult {
         })
         .unwrap_or_default();
     v.sort_by_key(|p| std::cmp::Reverse(p.0));
-    Ok(Json(
-        json!({"projects": v.into_iter().map(|(m, n)| json!({"name": n, "modified": m})).collect::<Vec<_>>()}),
-    ))
+    v
+}
+
+fn project_json(p: &Project, modified: Option<i64>) -> Value {
+    json!({"id": p.id, "name": p.name, "owner": p.owner_name, "visibility": p.visibility,
+           "team_id": p.team_id, "repo_url": p.repo_url, "default_branch": p.default_branch,
+           "created": p.created, "modified": modified})
+}
+
+/// The caller's projects (their workspace folders, each with a record) and the projects others
+/// share with them.
+async fn projects(State(st): St, headers: HeaderMap) -> ApiResult {
+    let u = need_user(&st, &headers)?;
+    // Folders made inside the sandbox get their record here.
+    let folders: HashMap<String, i64> = workspace_folders(&st, u.id)
+        .into_iter()
+        .map(|(m, n)| (n, m))
+        .collect();
+    let all = st.db.projects(&u.org)?;
+    for n in folders.keys() {
+        if !all.iter().any(|p| p.owner == u.id && &p.name == n) {
+            st.db.ensure_project(&u.org, u.id, n)?;
+        }
+    }
+    let all = st.db.projects(&u.org)?;
+    let mut mine: Vec<&Project> = all.iter().filter(|p| p.owner == u.id).collect();
+    // Most recently changed first; projects without a folder yet after them.
+    mine.sort_by_key(|p| std::cmp::Reverse(folders.get(&p.name).copied().unwrap_or(p.created)));
+    let teams = st.db.teams_of(&u.org, u.id)?;
+    let shared: Vec<Value> = all
+        .iter()
+        .filter(|p| p.owner != u.id && p.readable_by(&u, &teams))
+        .map(|p| project_json(p, None))
+        .collect();
+    let mine: Vec<Value> = mine
+        .into_iter()
+        .map(|p| project_json(p, folders.get(&p.name).copied()))
+        .collect();
+    Ok(Json(json!({"projects": mine, "shared": shared})))
 }
 
 async fn create_project(State(st): St, headers: HeaderMap, Json(b): Json<Value>) -> ApiResult {
     let u = need_user(&st, &headers)?;
+    if !u.can_run() {
+        return Err(forbidden("viewers can't create projects"));
+    }
     let name = b["name"].as_str().unwrap_or("").trim().to_string();
     if name.is_empty() || !valid_project(&name) {
         return Err(bad(
@@ -1357,7 +1429,93 @@ async fn create_project(State(st): St, headers: HeaderMap, Json(b): Json<Value>)
         return Err(bad("that project already exists"));
     }
     std::fs::create_dir_all(&d).map_err(|e| bad(e.to_string()))?;
-    Ok(Json(json!({"ok": true, "name": name})))
+    let p = st.db.ensure_project(&u.org, u.id, &name)?;
+    Ok(Json(json!({"ok": true, "name": name, "id": p.id})))
+}
+
+/// A project the caller may read: their own or shared with them. Anything else is "no such
+/// project", whether it exists or not. Admins also reach every project, to manage it.
+fn readable_project(st: &AppState, u: &User, id: &str, manage: bool) -> Result<Project, ApiError> {
+    let p = st
+        .db
+        .project(&u.org, id)?
+        .ok_or_else(|| not_found("project"))?;
+    let teams = st.db.teams_of(&u.org, u.id)?;
+    if p.readable_by(u, &teams) || (manage && p.manageable_by(u)) {
+        Ok(p)
+    } else {
+        Err(not_found("project"))
+    }
+}
+
+async fn project_get(State(st): St, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+    let u = need_user(&st, &headers)?;
+    let p = readable_project(&st, &u, &id, false)?;
+    Ok(Json(json!({
+        "project": project_json(&p, None),
+        "conversations": st.db.project_conversations(&u.org, &p.id)?,
+        "can_manage": p.manageable_by(&u),
+    })))
+}
+
+async fn project_patch(
+    State(st): St,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<Value>,
+) -> ApiResult {
+    let u = need_user(&st, &headers)?;
+    let p = readable_project(&st, &u, &id, true)?;
+    if !p.manageable_by(&u) {
+        return Err(forbidden(
+            "only the project's owner or an admin can change it",
+        ));
+    }
+    let patch = ProjectPatch::parse(&b).map_err(|e| bad(e.to_string()))?;
+    // People share with their own teams; admins with any team of the organisation.
+    if let Some(Some(t)) = &patch.team_id {
+        if !u.is_admin() && !st.db.teams_of(&u.org, u.id)?.contains(t) {
+            return Err(bad("you can only share with a team you are in"));
+        }
+    }
+    if !st.db.update_project(&u.org, &p.id, &patch)? {
+        return Err(not_found("project"));
+    }
+    st.db.log(
+        &u.org,
+        &u.username,
+        "project-updated",
+        &p.name,
+        &b.to_string(),
+    );
+    let p = st
+        .db
+        .project(&u.org, &p.id)?
+        .ok_or_else(|| not_found("project"))?;
+    Ok(Json(json!({"ok": true, "project": project_json(&p, None)})))
+}
+
+async fn project_delete(State(st): St, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+    let u = need_user(&st, &headers)?;
+    let p = readable_project(&st, &u, &id, true)?;
+    if !p.manageable_by(&u) {
+        return Err(forbidden(
+            "only the project's owner or an admin can remove it",
+        ));
+    }
+    if !st.db.delete_project(&u.org, &p.id)? {
+        return Err(not_found("project"));
+    }
+    st.db.log(
+        &u.org,
+        &u.username,
+        "project-removed",
+        &p.name,
+        &p.owner_name,
+    );
+    Ok(Json(
+        json!({"ok": true, "note": "The record is gone; the folder stays in its owner's workspace and comes back as a private project if it is used again."}),
+    ))
 }
 
 async fn conversations(State(st): St, headers: HeaderMap) -> ApiResult {
@@ -1644,8 +1802,8 @@ async fn admin_invite(State(st): St, headers: HeaderMap, Json(b): Json<Value>) -
     let a = need_admin(&st, &headers)?;
     let username = b["username"].as_str().unwrap_or("").trim().to_lowercase();
     let role = b["role"].as_str().unwrap_or("member");
-    if !matches!(role, "admin" | "member") {
-        return Err(bad("role must be admin or member"));
+    if !matches!(role, "admin" | "member" | "viewer") {
+        return Err(bad("role must be admin, member or viewer"));
     }
     if !super::db::valid_username(&username) {
         return Err(bad("usernames use letters, digits and . _ - @"));
@@ -1782,9 +1940,15 @@ async fn admin_put_key(
         return Err(bad("unknown provider"));
     }
     let k = check_key(b["key"].as_str().unwrap_or(""))?;
-    let (n, c) = st.vault.seal(0, &provider, &k)?;
-    st.db
-        .put_key(&a.org, 0, &provider, &n, &c, &crypto::hint(&k))?;
+    super::keys::store(
+        &*st.db,
+        &st.vault,
+        &a.org,
+        0,
+        &provider,
+        &k,
+        &crypto::hint(&k),
+    )?;
     st.db.log(
         &a.org,
         &a.username,
@@ -1969,6 +2133,83 @@ async fn metrics(State(st): St, ConnectInfo(peer): ConnectInfo<SocketAddr>) -> R
         now() - st.started,
     );
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
+}
+
+async fn admin_teams(State(st): St, headers: HeaderMap) -> ApiResult {
+    let a = need_admin(&st, &headers)?;
+    Ok(Json(json!({"teams": st.db.teams(&a.org)?})))
+}
+
+async fn admin_create_team(State(st): St, headers: HeaderMap, Json(b): Json<Value>) -> ApiResult {
+    let a = need_admin(&st, &headers)?;
+    let name = b["name"].as_str().unwrap_or("");
+    let id = st.db.create_team(&a.org, name)?;
+    st.db
+        .log(&a.org, &a.username, "team-created", name.trim(), "");
+    Ok(Json(json!({"ok": true, "id": id})))
+}
+
+async fn admin_update_team(
+    State(st): St,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<Value>,
+) -> ApiResult {
+    let a = need_admin(&st, &headers)?;
+    let team = st
+        .db
+        .teams(&a.org)?
+        .into_iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| not_found("team"))?;
+    if let Some(n) = b.get("name") {
+        let n = n.as_str().ok_or_else(|| bad("name must be text"))?;
+        st.db.rename_team(&a.org, &team.id, n)?;
+    }
+    if let Some(m) = b.get("members") {
+        let members: Vec<i64> = serde_json::from_value(m.clone())
+            .map_err(|_| bad("members must be a list of account ids"))?;
+        if !st.db.set_team_members(&a.org, &team.id, &members)? {
+            return Err(not_found("team"));
+        }
+    }
+    st.db.log(
+        &a.org,
+        &a.username,
+        "team-updated",
+        &team.name,
+        &b.to_string(),
+    );
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn admin_delete_team(State(st): St, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
+    let a = need_admin(&st, &headers)?;
+    let team = st
+        .db
+        .teams(&a.org)?
+        .into_iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| not_found("team"))?;
+    if !st.db.delete_team(&a.org, &team.id)? {
+        return Err(not_found("team"));
+    }
+    st.db
+        .log(&a.org, &a.username, "team-deleted", &team.name, "");
+    Ok(Json(json!({"ok": true})))
+}
+
+/// Every project in the organisation, for managing sharing. Names and owners only: an admin
+/// reads a project's conversations only when it is shared with them.
+async fn admin_projects(State(st): St, headers: HeaderMap) -> ApiResult {
+    let a = need_admin(&st, &headers)?;
+    let v: Vec<Value> = st
+        .db
+        .projects(&a.org)?
+        .iter()
+        .map(|p| project_json(p, None))
+        .collect();
+    Ok(Json(json!({"projects": v})))
 }
 
 async fn admin_log(State(st): St, headers: HeaderMap) -> ApiResult {

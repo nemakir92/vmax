@@ -167,12 +167,17 @@ fn one_org(db: &Db) {
     assert!(db.invite("bbbbbbbbbbbb2").unwrap().is_none());
 
     // Keys.
-    db.put_key(&a, 0, "anthropic", b"n", b"c", "sk-…1").unwrap();
-    db.put_key(&a, 0, "anthropic", b"n2", b"c2", "sk-…2")
+    db.put_key(&a, 0, "anthropic", b"n", b"c", 0, "sk-…1")
+        .unwrap();
+    db.put_key(&a, 0, "anthropic", b"n2", b"c2", 0, "sk-…2")
         .unwrap();
     assert_eq!(
         db.key(&a, 0, "anthropic").unwrap(),
-        Some((b"n2".to_vec(), b"c2".to_vec()))
+        Some(SealedKey {
+            nonce: b"n2".to_vec(),
+            ct: b"c2".to_vec(),
+            wrap: 0
+        })
     );
     assert_eq!(db.key_hints(&a, 0).unwrap()[0]["hint"], "sk-…2");
     assert!(db.drop_key(&a, 0, "anthropic").unwrap());
@@ -243,12 +248,14 @@ fn two_orgs(db: &Db) {
     assert_eq!(db.org(&b).unwrap().name, "Beta");
 
     // Keys.
-    db.put_key(&a, 0, "openai", b"n", b"secret-a", "a").unwrap();
+    db.put_key(&a, 0, "openai", b"n", b"secret-a", 0, "a")
+        .unwrap();
     assert!(db.key(&b, 0, "openai").unwrap().is_none());
     assert!(db.key_hints(&b, 0).unwrap().is_empty());
     assert!(!db.drop_key(&b, 0, "openai").unwrap());
-    db.put_key(&b, 0, "openai", b"n", b"secret-b", "b").unwrap();
-    assert_eq!(db.key(&a, 0, "openai").unwrap().unwrap().1, b"secret-a");
+    db.put_key(&b, 0, "openai", b"n", b"secret-b", 0, "b")
+        .unwrap();
+    assert_eq!(db.key(&a, 0, "openai").unwrap().unwrap().ct, b"secret-a");
 
     // Usage.
     let u = usage(1, 1);
@@ -291,13 +298,201 @@ fn two_orgs(db: &Db) {
         .iter()
         .all(|e| e["action"] != "secret-action"));
 
+    // Projects and teams.
+    let pa = db.ensure_project(&a, ana, "secret-app").unwrap();
+    assert!(db.project(&b, &pa.id).unwrap().is_none());
+    assert!(db.projects(&b).unwrap().iter().all(|p| p.id != pa.id));
+    let share = ProjectPatch::parse(&json!({"visibility": "org"})).unwrap();
+    assert!(!db.update_project(&b, &pa.id, &share).unwrap());
+    assert!(!db.delete_project(&b, &pa.id).unwrap());
+    assert_eq!(
+        db.project(&a, &pa.id).unwrap().unwrap().visibility,
+        "private"
+    );
+    assert!(
+        db.ensure_project(&b, ana, "sneaky").is_err(),
+        "ana is not in b"
+    );
+    db.upsert_conversation(&a, ana, "c-p", "secret-app");
+    assert!(db.project_conversations(&b, &pa.id).unwrap().is_empty());
+    assert_eq!(db.project_conversations(&a, &pa.id).unwrap().len(), 1);
+    let ta = db.create_team(&a, "A team").unwrap();
+    let tb = db.create_team(&b, "A team").unwrap();
+    assert!(db.teams(&b).unwrap().iter().all(|t| t.id != ta));
+    assert!(!db.rename_team(&b, &ta, "x").unwrap());
+    assert!(!db.delete_team(&b, &ta).unwrap());
+    assert!(!db.set_team_members(&b, &ta, &[zed]).unwrap());
+    assert!(
+        db.set_team_members(&b, &tb, &[ana]).is_err(),
+        "ana is not in b"
+    );
+    assert!(
+        db.set_team_members(&a, &ta, &[zed]).is_err(),
+        "zed is not in a"
+    );
+    let to_b_team = ProjectPatch::parse(&json!({"visibility": "team", "team_id": tb})).unwrap();
+    assert!(db.update_project(&a, &pa.id, &to_b_team).is_err());
+    assert!(db.teams_of(&b, ana).unwrap().is_empty());
+
+    // Data keys and stored keys.
+    assert!(db.set_org_dek(&b, b"nb", b"kb").unwrap());
+    assert_ne!(db.org_dek(&a).unwrap(), db.org_dek(&b).unwrap());
+    assert!(
+        !db.rewrap_key(&b, 0, "openai", b"n", b"x", b"y", 1)
+            .unwrap_or(false)
+            || db.key(&b, 0, "openai").unwrap().unwrap().ct == b"y"
+    );
+    assert_eq!(db.key(&a, 0, "openai").unwrap().unwrap().ct, b"secret-a");
+
+    // Operator lookups.
+    assert_eq!(db.org_by_slug("beta").unwrap(), Some(b.clone()));
+    assert!(db.org_by_slug("nope").unwrap().is_none());
+    assert_eq!(db.orgs().unwrap().len(), 2);
+
     // A session belongs to the organisation it was started in.
     db.add_web_session(&b, "s-zed", zed, 60, "").unwrap();
     assert_eq!(db.web_session_user("s-zed").unwrap().unwrap().org, b);
 }
 
+/// Projects, teams, sharing and the viewer role, within one organisation.
+fn projects_and_teams(db: &Db) {
+    let a = db.home_org().unwrap();
+    let own = db.create_user(&a, "pat", "", "member", "h", "org").unwrap();
+    let mate = db.create_user(&a, "mia", "", "member", "h", "org").unwrap();
+    let outsider = db.create_user(&a, "oz", "", "member", "h", "org").unwrap();
+    let viewer = db.create_user(&a, "vic", "", "viewer", "h", "org").unwrap();
+    let as_user = |id| db.user(&a, id).unwrap().unwrap();
+    assert!(!as_user(viewer).can_run());
+    assert!(as_user(own).can_run());
+    db.update_user(&a, outsider, &patch(json!({"role": "viewer"})))
+        .unwrap();
+    db.update_user(&a, outsider, &patch(json!({"role": "member"})))
+        .unwrap();
+
+    // A folder someone works in becomes a private project; asking again returns the same one.
+    db.upsert_conversation(&a, own, "c1", "app");
+    let p = db.ensure_project(&a, own, "app").unwrap();
+    assert_eq!(db.ensure_project(&a, own, "app").unwrap().id, p.id);
+    assert_eq!(
+        (p.visibility.as_str(), p.owner_name.as_str()),
+        ("private", "pat")
+    );
+    assert!(db.ensure_project(&a, own, "").is_err());
+    // Conversations from before the record joined it; new ones join it at once.
+    db.upsert_conversation(&a, own, "c2", "app");
+    let convs = db.project_conversations(&a, &p.id).unwrap();
+    assert_eq!(convs.len(), 2);
+    assert_eq!(convs[0]["user"], "pat");
+    // Another person's folder of the same name is a different project.
+    let theirs = db.ensure_project(&a, mate, "app").unwrap();
+    assert_ne!(theirs.id, p.id);
+
+    let teams_of = |id| db.teams_of(&a, id).unwrap();
+    let readable = |pr: &Project, id| pr.readable_by(&as_user(id), &teams_of(id));
+    assert!(readable(&p, own) && !readable(&p, mate) && !readable(&p, viewer));
+
+    // Teams.
+    let t = db.create_team(&a, " Platform ").unwrap();
+    assert!(db.create_team(&a, "Platform").is_err());
+    assert!(db.create_team(&a, "  ").is_err());
+    assert!(db.set_team_members(&a, &t, &[own, mate, viewer]).unwrap());
+    assert!(db.set_team_members(&a, &t, &[own, 999_999]).is_err());
+    assert_eq!(db.teams(&a).unwrap()[0].members, vec![own, mate, viewer]);
+    assert_eq!(teams_of(mate), vec![t.clone()]);
+    assert!(db.rename_team(&a, &t, "Platform team").unwrap());
+    assert_eq!(db.teams(&a).unwrap()[0].name, "Platform team");
+    assert!(!db.set_team_members(&a, &new_id(), &[own]).unwrap());
+
+    // Sharing with the team, then the organisation.
+    let share = |v| ProjectPatch::parse(&v).unwrap();
+    assert!(db
+        .update_project(&a, &p.id, &share(json!({"visibility": "team"})))
+        .is_err());
+    assert!(db
+        .update_project(
+            &a,
+            &p.id,
+            &share(json!({"visibility": "team", "team_id": new_id()}))
+        )
+        .is_err());
+    assert!(db
+        .update_project(
+            &a,
+            &p.id,
+            &share(json!({"visibility": "team", "team_id": t, "repo_url": "https://github.com/acme/app", "default_branch": "main"}))
+        )
+        .unwrap());
+    let p = db.project(&a, &p.id).unwrap().unwrap();
+    assert_eq!(
+        (p.repo_url.as_str(), p.default_branch.as_str()),
+        ("https://github.com/acme/app", "main")
+    );
+    assert!(readable(&p, mate) && readable(&p, viewer) && !readable(&p, outsider));
+    assert!(p.manageable_by(&as_user(own)) && !p.manageable_by(&as_user(mate)));
+    assert!(ProjectPatch::parse(&json!({"repo_url": "file:///etc"})).is_err());
+    assert!(ProjectPatch::parse(&json!({"default_branch": "-x"})).is_err());
+    assert!(ProjectPatch::parse(&json!({"visibility": "public"})).is_err());
+    db.update_project(&a, &p.id, &share(json!({"visibility": "org"})))
+        .unwrap();
+    assert!(readable(&db.project(&a, &p.id).unwrap().unwrap(), outsider));
+
+    // Deleting a team makes its projects private again.
+    db.update_project(
+        &a,
+        &p.id,
+        &share(json!({"visibility": "team", "team_id": t})),
+    )
+    .unwrap();
+    assert!(db.delete_team(&a, &t).unwrap());
+    assert!(!db.delete_team(&a, &t).unwrap());
+    let p = db.project(&a, &p.id).unwrap().unwrap();
+    assert_eq!(
+        (p.visibility.as_str(), p.team_id.clone()),
+        ("private", None)
+    );
+    assert!(teams_of(mate).is_empty());
+
+    // Removing the record keeps the conversations, unlinked.
+    assert!(db.delete_project(&a, &p.id).unwrap());
+    assert!(db.project(&a, &p.id).unwrap().is_none());
+    assert!(db.project_conversations(&a, &p.id).unwrap().is_empty());
+    assert_eq!(db.conversations(&a, own).unwrap().len(), 2);
+    assert!(db.projects(&a).unwrap().iter().any(|x| x.id == theirs.id));
+}
+
+/// Data keys: one per organisation, set once; old keys re-wrapped only if unchanged.
+fn data_keys(db: &Db) {
+    let a = db.home_org().unwrap();
+    assert!(db.org_dek(&a).unwrap().is_none());
+    assert!(db.set_org_dek(&a, b"n1", b"k1").unwrap());
+    assert!(!db.set_org_dek(&a, b"n2", b"k2").unwrap());
+    assert_eq!(
+        db.org_dek(&a).unwrap(),
+        Some((b"n1".to_vec(), b"k1".to_vec()))
+    );
+    db.put_key(&a, 0, "old", b"nonce-old", b"ct", 0, "x")
+        .unwrap();
+    db.put_key(&a, 0, "new", b"nonce-new", b"ct", 1, "x")
+        .unwrap();
+    let un = db.unwrapped_keys(&a).unwrap();
+    assert_eq!(un.len(), 1);
+    assert_eq!(un[0].1, "old");
+    assert!(!db
+        .rewrap_key(&a, 0, "old", b"stale", b"n", b"c", 1)
+        .unwrap());
+    assert!(db
+        .rewrap_key(&a, 0, "old", b"nonce-old", b"n", b"c", 1)
+        .unwrap());
+    assert_eq!(db.key(&a, 0, "old").unwrap().unwrap().wrap, 1);
+    assert!(db.unwrapped_keys(&a).unwrap().is_empty());
+    db.drop_key(&a, 0, "old").unwrap();
+    db.drop_key(&a, 0, "new").unwrap();
+}
+
 pub(crate) fn suite(db: &Db) {
     one_org(db);
+    projects_and_teams(db);
+    data_keys(db);
     two_orgs(db);
 }
 
@@ -309,7 +504,7 @@ fn sqlite_store() {
     // Reopening is a no-op.
     drop(db);
     let db = sqlite::Sqlite::open(&d.path().join("t.db")).unwrap();
-    assert_eq!(db.user_count().unwrap(), 5);
+    assert_eq!(db.user_count().unwrap(), 9);
 }
 
 #[test]
@@ -334,16 +529,20 @@ fn postgres_store() {
     assert_eq!(db.count_as(&beta, "organisations").unwrap(), 1);
     assert_eq!(db.count_as(&beta, "memberships").unwrap(), 1);
     assert_eq!(db.count_as(&beta, "keys").unwrap(), 1);
+    assert_eq!(db.count_as(&beta, "teams").unwrap(), 1);
+    assert_eq!(db.count_as(&beta, "team_members").unwrap(), 0);
+    assert_eq!(db.count_as(&beta, "projects").unwrap(), 0);
+    assert!(db.count_as(&a, "projects").unwrap() >= 2);
     assert_eq!(db.count_as(&beta, "ledger").unwrap(), 0);
     assert_eq!(db.count_as(&beta, "conversations").unwrap(), 0);
     assert_eq!(db.count_as(&beta, "admin_log").unwrap(), 0);
-    assert!(db.count_as(&a, "memberships").unwrap() >= 4);
+    assert!(db.count_as(&a, "memberships").unwrap() >= 8);
     assert!(db.backup_to(std::path::Path::new("/tmp/x")).is_err());
 
     // Opening again runs no migration twice.
     drop(db);
     let db = postgres::Postgres::open(&url).unwrap();
-    assert_eq!(db.user_count().unwrap(), 5);
+    assert_eq!(db.user_count().unwrap(), 9);
 }
 
 #[test]
@@ -446,7 +645,7 @@ fn upgrade_from_before_organisations() {
     assert_eq!(db.invite("inv").unwrap().unwrap().org, org);
 
     // Keys, usage, conversations, settings and the log move into the organisation.
-    assert_eq!(db.key(&org, 0, "anthropic").unwrap().unwrap().1, vec![2]);
+    assert_eq!(db.key(&org, 0, "anthropic").unwrap().unwrap().ct, vec![2]);
     assert_eq!(db.key_hints(&org, 3).unwrap()[0]["hint"], "sk-…bob");
     assert!((db.org_spend(&org, 2, 0) - 3.25).abs() < 1e-9);
     assert_eq!(db.conversations(&org, 2).unwrap()[0]["title"], "Fix it");
@@ -478,4 +677,39 @@ fn refuses_a_newer_schema() {
     }
     let e = sqlite::Sqlite::open(&path).err().unwrap().to_string();
     assert!(e.contains("newer V-max"), "{e}");
+}
+
+#[test]
+fn upgrade_from_k1() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("vmax.db");
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(sqlite::V1).unwrap();
+        c.execute_batch(
+            "INSERT INTO organisations(id, slug, name, settings, created) VALUES('0190a0a0-0000-7000-8000-000000000001', 'default', 'Acme', '{}', 1);
+             INSERT INTO users(id, username, name, pw_hash, created) VALUES(1, 'ana', 'Ana', 'h', 1);
+             INSERT INTO memberships(org_id, user_id, role, created) VALUES('0190a0a0-0000-7000-8000-000000000001', 1, 'owner', 1);
+             INSERT INTO keys(org_id, owner, provider, nonce, ct, hint, updated) VALUES('0190a0a0-0000-7000-8000-000000000001', 0, 'anthropic', x'01', x'02', 'h', 1);
+             INSERT INTO conversations(org_id, id, user_id, project, title, created, updated) VALUES('0190a0a0-0000-7000-8000-000000000001', 's1', 1, 'app', 'Old chat', 1, 1);
+             PRAGMA user_version=1;",
+        )
+        .unwrap();
+    }
+    let db = sqlite::Sqlite::open(&path).unwrap();
+    let org = db.home_org().unwrap();
+    // Keys keep working and are marked as still under the master key, for re-wrapping.
+    assert_eq!(db.key(&org, 0, "anthropic").unwrap().unwrap().wrap, 0);
+    assert_eq!(db.unwrapped_keys(&org).unwrap().len(), 1);
+    // The folder's project picks up the conversation held in it.
+    let p = db.ensure_project(&org, 1, "app").unwrap();
+    assert_eq!(
+        db.project_conversations(&org, &p.id).unwrap()[0]["title"],
+        "Old chat"
+    );
+    let v: i64 = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, sqlite::SCHEMA_VERSION);
 }

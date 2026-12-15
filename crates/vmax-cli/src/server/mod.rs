@@ -17,6 +17,7 @@ pub mod db;
 pub mod egress;
 pub mod gateway;
 pub mod git;
+pub mod keys;
 pub mod runner;
 pub mod sso;
 mod web;
@@ -308,6 +309,9 @@ impl AppState {
     }
 
     pub async fn runner_for(&self, user: &db::User) -> Result<Arc<runner::Runner>> {
+        if !user.can_run() {
+            bail!("viewers can read what is shared with them but can't start sessions");
+        }
         let rs = self.runtime_settings(&user.org);
         let providers = self.sandbox_providers();
         self.runners
@@ -391,6 +395,36 @@ fn daily_backup(st: &AppState) -> Result<()> {
     Ok(())
 }
 
+/// Every folder in everyone's workspace gets a project record (private, owned by that person).
+/// Links are skipped: they may have been made inside a sandbox. Returns how many were new.
+fn sync_projects(db: &db::Db, data: &Path) -> Result<usize> {
+    let mut added = 0;
+    for o in db.orgs()? {
+        let Some(org) = db.org_by_slug(&o.slug)? else {
+            continue;
+        };
+        let known: std::collections::HashSet<(i64, String)> = db
+            .projects(&org)?
+            .into_iter()
+            .map(|p| (p.owner, p.name))
+            .collect();
+        for u in db.users(&org)? {
+            let Ok(rd) = std::fs::read_dir(runner::user_dirs(data, u.id).work) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                let dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                if dir && runner::valid_project(&name) && !known.contains(&(u.id, name.clone())) {
+                    db.ensure_project(&org, u.id, &name)?;
+                    added += 1;
+                }
+            }
+        }
+    }
+    Ok(added)
+}
+
 /// Tell systemd (Type=notify) the server is ready, so firewall rules that refer to its
 /// sandbox group can be loaded after it exists.
 fn notify_ready() {
@@ -466,15 +500,36 @@ pub enum ServerCmd {
     /// Make a sign-up link for a new account
     AddUser {
         username: String,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "viewer")]
         admin: bool,
+        /// Can read what is shared with them, but can't start sessions or call models
+        #[arg(long)]
+        viewer: bool,
+        /// Organisation slug (default: the server's first organisation)
+        #[arg(long)]
+        org: Option<String>,
     },
     /// Make a link that sets a new password
-    ResetPassword { username: String },
+    ResetPassword {
+        username: String,
+        #[arg(long)]
+        org: Option<String>,
+    },
     /// Store an organisation API key (read from stdin) for a provider
-    SetKey { provider: String },
+    SetKey {
+        provider: String,
+        #[arg(long)]
+        org: Option<String>,
+    },
     /// Disable an account at once: signs it out everywhere and revokes its terminals
-    DisableUser { username: String },
+    DisableUser {
+        username: String,
+        #[arg(long)]
+        org: Option<String>,
+    },
+    /// Organisations on this server
+    #[command(subcommand)]
+    Org(OrgCmd),
     /// After changing sign-in provider: let accounts bind to the new one at their next sign-in
     /// (matched by email address)
     ResetSso {
@@ -483,7 +538,37 @@ pub enum ServerCmd {
         all: bool,
     },
     /// Show accounts, keys and settings
-    Status,
+    Status {
+        #[arg(long)]
+        org: Option<String>,
+    },
+}
+
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum OrgCmd {
+    /// List the organisations
+    List,
+    /// Create an organisation and a sign-up link for its first admin (who becomes its owner)
+    Create {
+        /// Short name used in commands: lowercase letters, digits and -
+        slug: String,
+        /// Display name
+        #[arg(long)]
+        name: String,
+        /// Username of its first admin (a new account)
+        #[arg(long)]
+        admin: String,
+    },
+}
+
+/// The organisation a command works on: `--org <slug>`, or the server's first.
+fn pick_org(db: &db::Db, slug: &Option<String>) -> Result<db::OrgScope> {
+    match slug {
+        None => db.home_org(),
+        Some(s) => db
+            .org_by_slug(s)?
+            .ok_or_else(|| anyhow!("no organisation '{s}' (see `vmax server org list`)")),
+    }
 }
 
 pub fn data_dir(arg: Option<PathBuf>) -> PathBuf {
@@ -553,7 +638,12 @@ pub async fn run(cmd: ServerCmd, data: PathBuf) -> Result<i32> {
             );
             Ok(0)
         }
-        ServerCmd::AddUser { username, admin } => {
+        ServerCmd::AddUser {
+            username,
+            admin,
+            viewer,
+            org,
+        } => {
             let cfg = ServerConfig::load(&data)?;
             let db = open_db(&data)?;
             if !db::valid_username(&username) {
@@ -562,8 +652,14 @@ pub async fn run(cmd: ServerCmd, data: PathBuf) -> Result<i32> {
             if db.account_by_name(&username)?.is_some() {
                 bail!("'{username}' already has an account; use `vmax server reset-password`");
             }
-            let org = db.home_org()?;
-            let role = if admin { "admin" } else { "member" };
+            let org = pick_org(&*db, &org)?;
+            let role = if admin {
+                "admin"
+            } else if viewer {
+                "viewer"
+            } else {
+                "member"
+            };
             let l = make_link(&*db, &org, "invite", &username, role, None, 0, 72)?;
             db.log(&org, "cli", "invite", &username, role);
             println!(
@@ -572,10 +668,10 @@ pub async fn run(cmd: ServerCmd, data: PathBuf) -> Result<i32> {
             );
             Ok(0)
         }
-        ServerCmd::ResetPassword { username } => {
+        ServerCmd::ResetPassword { username, org } => {
             let cfg = ServerConfig::load(&data)?;
             let db = open_db(&data)?;
-            let org = db.home_org()?;
+            let org = pick_org(&*db, &org)?;
             let u = db
                 .member_by_name(&org, &username)?
                 .ok_or_else(|| anyhow!("no account '{username}'"))?;
@@ -588,7 +684,7 @@ pub async fn run(cmd: ServerCmd, data: PathBuf) -> Result<i32> {
             );
             Ok(0)
         }
-        ServerCmd::SetKey { provider } => {
+        ServerCmd::SetKey { provider, org } => {
             let cfg = ServerConfig::load(&data)?;
             if !cfg.providers.contains_key(&provider) {
                 bail!("unknown provider '{provider}' (see server.json)");
@@ -607,9 +703,8 @@ pub async fn run(cmd: ServerCmd, data: PathBuf) -> Result<i32> {
             if key.is_empty() || key.chars().any(char::is_whitespace) {
                 bail!("that doesn't look like an API key");
             }
-            let org = db.home_org()?;
-            let (n, c) = vault.seal(0, &provider, key)?;
-            db.put_key(&org, 0, &provider, &n, &c, &crypto::hint(key))?;
+            let org = pick_org(&*db, &org)?;
+            keys::store(&*db, &vault, &org, 0, &provider, key, &crypto::hint(key))?;
             db.log(&org, "cli", "set-key", &provider, &crypto::hint(key));
             println!(
                 "saved the organisation key for {provider} ({})",
@@ -617,9 +712,9 @@ pub async fn run(cmd: ServerCmd, data: PathBuf) -> Result<i32> {
             );
             Ok(0)
         }
-        ServerCmd::DisableUser { username } => {
+        ServerCmd::DisableUser { username, org } => {
             let db = open_db(&data)?;
-            let org = db.home_org()?;
+            let org = pick_org(&*db, &org)?;
             let u = db
                 .member_by_name(&org, &username)?
                 .ok_or_else(|| anyhow!("no account '{username}'"))?;
@@ -664,10 +759,10 @@ pub async fn run(cmd: ServerCmd, data: PathBuf) -> Result<i32> {
             println!("{n} account(s) will bind to the sign-in provider at their next sign-in");
             Ok(0)
         }
-        ServerCmd::Status => {
+        ServerCmd::Status { org } => {
             let cfg = ServerConfig::load(&data)?;
             let db = open_db(&data)?;
-            let org = db.home_org()?;
+            let org = pick_org(&*db, &org)?;
             let o = db.org(&org)?;
             println!("data:    {}", data.display());
             println!(
@@ -708,6 +803,40 @@ pub async fn run(cmd: ServerCmd, data: PathBuf) -> Result<i32> {
                     u.key_mode
                 );
             }
+            Ok(0)
+        }
+        ServerCmd::Org(OrgCmd::List) => {
+            let db = open_db(&data)?;
+            for o in db.orgs()? {
+                let n = db
+                    .org_by_slug(&o.slug)?
+                    .map(|s| db.users(&s).map(|u| u.len()).unwrap_or(0))
+                    .unwrap_or(0);
+                println!("{:<24} {:<32} {n} member(s)", o.slug, o.name);
+            }
+            Ok(0)
+        }
+        ServerCmd::Org(OrgCmd::Create { slug, name, admin }) => {
+            let cfg = ServerConfig::load(&data)?;
+            let db = open_db(&data)?;
+            if !db::valid_username(&admin) {
+                bail!("usernames use letters, digits and . _ - @");
+            }
+            if db.account_by_name(&admin)?.is_some() {
+                bail!(
+                    "'{admin}' already has an account; choose a new username for this \
+                     organisation's first admin (one account in several organisations comes later)"
+                );
+            }
+            let org = db.create_org(&name, &slug)?;
+            let l = make_link(&*db, &org, "invite", &admin, "admin", None, 0, 72)?;
+            db.log(&org, "cli", "organisation-created", &slug, &name);
+            db.log(&org, "cli", "invite", &admin, "admin");
+            println!(
+                "Created {} ({slug}). Sign-up link for its first admin, {admin} (valid 3 days):\n  {}{l}",
+                name.trim(),
+                cfg.base_url()
+            );
             Ok(0)
         }
         ServerCmd::Start {
@@ -781,6 +910,19 @@ async fn start(data: PathBuf, allow_no_sandbox: bool, allow_root: bool) -> Resul
     };
     let vault = crypto::Vault::open(&data)?;
     let db = open_db(&data)?;
+    // Keys saved before organisations had data keys move under them (once; a no-op after).
+    match keys::rewrap_all(&*db, &vault) {
+        Ok(0) => {}
+        Ok(n) => eprintln!(
+            "vmax server: {n} stored key(s) now encrypted with their organisation's data key"
+        ),
+        Err(e) => eprintln!("vmax server: warning: could not move stored keys to data keys: {e:#}"),
+    }
+    match sync_projects(&*db, &data) {
+        Ok(0) => {}
+        Ok(n) => eprintln!("vmax server: {n} workspace folder(s) registered as projects"),
+        Err(e) => eprintln!("vmax server: warning: could not register workspace folders: {e:#}"),
+    }
     let cgroup = runner::cgroup_setup();
     let listener = tokio::net::TcpListener::bind(&cfg.listen)
         .await

@@ -81,7 +81,7 @@ pub struct User {
     pub id: i64,
     pub username: String,
     pub name: String,
-    /// "owner", "admin" or "member".
+    /// "owner", "admin", "member" or "viewer".
     pub role: String,
     pub active: bool,
     pub key_mode: String,
@@ -101,6 +101,130 @@ impl User {
     pub fn is_owner(&self) -> bool {
         self.role == "owner"
     }
+
+    /// Viewers read what is shared with them; they start no sandbox and call no model.
+    pub fn can_run(&self) -> bool {
+        self.role != "viewer"
+    }
+}
+
+/// A project: a named workspace folder of its owner, which can be shared with a team or the whole
+/// organisation.
+#[derive(Debug, Clone, Serialize)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub owner: i64,
+    pub owner_name: String,
+    /// "private", "team" or "org".
+    pub visibility: String,
+    pub team_id: Option<String>,
+    pub repo_url: String,
+    pub default_branch: String,
+    pub created: i64,
+}
+
+impl Project {
+    /// Who may see the project and its conversations. Admins manage every project but read only
+    /// what is shared with them, like everyone else.
+    pub fn readable_by(&self, u: &User, teams: &[String]) -> bool {
+        self.owner == u.id
+            || self.visibility == "org"
+            || (self.visibility == "team"
+                && self.team_id.as_ref().is_some_and(|t| teams.contains(t)))
+    }
+
+    /// Who may change its sharing and settings or delete it.
+    pub fn manageable_by(&self, u: &User) -> bool {
+        self.owner == u.id || u.is_admin()
+    }
+}
+
+/// A change to a project's settings, checked before it reaches the database.
+#[derive(Debug, Default)]
+pub struct ProjectPatch {
+    pub visibility: Option<String>,
+    /// Some(None) clears the team.
+    pub team_id: Option<Option<String>>,
+    pub repo_url: Option<String>,
+    pub default_branch: Option<String>,
+}
+
+impl ProjectPatch {
+    pub fn parse(v: &Value) -> Result<ProjectPatch> {
+        let mut p = ProjectPatch::default();
+        if let Some(x) = v.get("visibility") {
+            let x = x.as_str().unwrap_or("");
+            if !matches!(x, "private" | "team" | "org") {
+                bail!("visibility must be private, team or org");
+            }
+            p.visibility = Some(x.to_string());
+        }
+        if let Some(t) = v.get("team_id") {
+            p.team_id = Some(match t {
+                Value::Null => None,
+                Value::String(s) if valid_id(s) => Some(s.clone()),
+                _ => bail!("team_id must be a team's id or null"),
+            });
+        }
+        if let Some(r) = v.get("repo_url") {
+            let r = r
+                .as_str()
+                .ok_or_else(|| anyhow!("repo_url must be text"))?
+                .trim();
+            let ok = r.is_empty()
+                || (r.len() <= 300
+                    && !r.chars().any(|c| c.is_whitespace() || c.is_control())
+                    && (r.starts_with("https://")
+                        || r.starts_with("ssh://")
+                        || r.starts_with("git@")));
+            if !ok {
+                bail!("repo_url must start with https://, ssh:// or git@");
+            }
+            p.repo_url = Some(r.to_string());
+        }
+        if let Some(b) = v.get("default_branch") {
+            let b = b
+                .as_str()
+                .ok_or_else(|| anyhow!("default_branch must be text"))?
+                .trim();
+            let ok = b.len() <= 100
+                && b.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+                && !b.starts_with(['-', '/', '.']);
+            if !ok {
+                bail!("bad branch name");
+            }
+            p.default_branch = Some(b.to_string());
+        }
+        Ok(p)
+    }
+}
+
+/// A group of members, used to share projects.
+#[derive(Debug, Clone, Serialize)]
+pub struct Team {
+    pub id: String,
+    pub name: String,
+    pub members: Vec<i64>,
+    pub created: i64,
+}
+
+/// A stored provider key, still encrypted. `wrap` 0: under the master key (before data keys);
+/// 1: under the organisation's data key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SealedKey {
+    pub nonce: Vec<u8>,
+    pub ct: Vec<u8>,
+    pub wrap: i32,
+}
+
+pub fn team_name(name: &str) -> Result<String> {
+    let n: String = name.trim().chars().take(60).collect();
+    if n.is_empty() {
+        bail!("the team needs a name");
+    }
+    Ok(n)
 }
 
 /// An account, independent of any organisation: what signing in needs.
@@ -149,8 +273,8 @@ impl MemberPatch {
             ..Default::default()
         };
         if let Some(r) = patch["role"].as_str() {
-            if !matches!(r, "admin" | "member") {
-                bail!("role must be admin or member");
+            if !matches!(r, "admin" | "member" | "viewer") {
+                bail!("role must be admin, member or viewer");
             }
             p.role = Some(r.to_string());
         }
@@ -208,11 +332,18 @@ pub trait Store: Send + Sync {
     /// The organisation this server was set up with (the oldest). For the server operator's own
     /// commands and for single sign-on, which is configured per server in the selfhost profile.
     fn home_org(&self) -> Result<OrgScope>;
-    /// A new organisation. Nothing in the product calls this yet: creating organisations arrives
-    /// with organisation administration (K2) and sign-up (Phase 7).
-    #[allow(dead_code)]
+    /// A new organisation (the server operator's `vmax server org create`; sign-up comes later).
     fn create_org(&self, name: &str, slug: &str) -> Result<OrgScope>;
     fn org(&self, s: &OrgScope) -> Result<Org>;
+    /// Every organisation on the server (for the server operator).
+    fn orgs(&self) -> Result<Vec<Org>>;
+    /// An organisation by its slug (for the server operator's commands).
+    fn org_by_slug(&self, slug: &str) -> Result<Option<OrgScope>>;
+    /// The organisation's data key, wrapped by the master key.
+    #[allow(clippy::type_complexity)]
+    fn org_dek(&self, s: &OrgScope) -> Result<Option<(Vec<u8>, Vec<u8>)>>;
+    /// Stores the wrapped data key if the organisation has none yet; false if it already had one.
+    fn set_org_dek(&self, s: &OrgScope, nonce: &[u8], ct: &[u8]) -> Result<bool>;
     fn rename_org(&self, s: &OrgScope, name: &str) -> Result<()>;
     /// An organisation setting (what was global before organisations: policy, models, budgets).
     fn setting(&self, s: &OrgScope, key: &str) -> Option<Value>;
@@ -233,7 +364,8 @@ pub trait Store: Send + Sync {
         pw_hash: &str,
         key_mode: &str,
     ) -> Result<i64>;
-    /// Adds an existing account to the organisation (no-op if it is already a member).
+    /// Adds an existing account to the organisation (no-op if it is already a member). For
+    /// accounts in several organisations, which need an organisation switch first.
     #[allow(dead_code)]
     fn add_member(&self, s: &OrgScope, user: i64, role: &str, key_mode: &str) -> Result<()>;
     fn user(&self, s: &OrgScope, id: i64) -> Result<Option<User>>;
@@ -304,6 +436,7 @@ pub trait Store: Send + Sync {
 
     // ── provider keys (encrypted by the caller); owner 0 = the organisation ──
 
+    #[allow(clippy::too_many_arguments)]
     fn put_key(
         &self,
         s: &OrgScope,
@@ -311,10 +444,24 @@ pub trait Store: Send + Sync {
         provider: &str,
         nonce: &[u8],
         ct: &[u8],
+        wrap: i32,
         hint: &str,
     ) -> Result<()>;
-    #[allow(clippy::type_complexity)]
-    fn key(&self, s: &OrgScope, owner: i64, provider: &str) -> Result<Option<(Vec<u8>, Vec<u8>)>>;
+    fn key(&self, s: &OrgScope, owner: i64, provider: &str) -> Result<Option<SealedKey>>;
+    /// Keys still under the master key: (owner, provider, key).
+    fn unwrapped_keys(&self, s: &OrgScope) -> Result<Vec<(i64, String, SealedKey)>>;
+    /// Replaces a key's ciphertext if it is still the one read (`old_nonce`); false otherwise.
+    #[allow(clippy::too_many_arguments)]
+    fn rewrap_key(
+        &self,
+        s: &OrgScope,
+        owner: i64,
+        provider: &str,
+        old_nonce: &[u8],
+        nonce: &[u8],
+        ct: &[u8],
+        wrap: i32,
+    ) -> Result<bool>;
     fn drop_key(&self, s: &OrgScope, owner: i64, provider: &str) -> Result<bool>;
     /// [{provider, hint, updated}] for one owner. Never the key itself.
     fn key_hints(&self, s: &OrgScope, owner: i64) -> Result<Vec<Value>>;
@@ -337,6 +484,33 @@ pub trait Store: Send + Sync {
     fn forget_conversation(&self, s: &OrgScope, user: i64, id: &str) -> Result<bool>;
     fn conversations(&self, s: &OrgScope, user: i64) -> Result<Vec<Value>>;
     fn conversation_project(&self, s: &OrgScope, user: i64, id: &str) -> Option<String>;
+
+    // ── teams ──
+
+    fn create_team(&self, s: &OrgScope, name: &str) -> Result<String>;
+    fn teams(&self, s: &OrgScope) -> Result<Vec<Team>>;
+    fn rename_team(&self, s: &OrgScope, id: &str, name: &str) -> Result<bool>;
+    /// Projects shared with the team become private again.
+    fn delete_team(&self, s: &OrgScope, id: &str) -> Result<bool>;
+    /// Replaces the team's members; each must be a member of the organisation. False if there is
+    /// no such team.
+    fn set_team_members(&self, s: &OrgScope, id: &str, members: &[i64]) -> Result<bool>;
+    /// The ids of the teams a member is in.
+    fn teams_of(&self, s: &OrgScope, user: i64) -> Result<Vec<String>>;
+
+    // ── projects ──
+
+    /// The member's project with this folder name, made (private) if it has no record yet.
+    fn ensure_project(&self, s: &OrgScope, owner: i64, name: &str) -> Result<Project>;
+    fn project(&self, s: &OrgScope, id: &str) -> Result<Option<Project>>;
+    /// Every project in the organisation (callers filter by who may read them).
+    fn projects(&self, s: &OrgScope) -> Result<Vec<Project>>;
+    /// False if there is no such project. A team must belong to the organisation.
+    fn update_project(&self, s: &OrgScope, id: &str, p: &ProjectPatch) -> Result<bool>;
+    /// Removes the record (the folder stays in its owner's workspace).
+    fn delete_project(&self, s: &OrgScope, id: &str) -> Result<bool>;
+    /// The conversations held in a project: [{id, title, user, created, updated}].
+    fn project_conversations(&self, s: &OrgScope, project: &str) -> Result<Vec<Value>>;
 
     // ── audit log ──
 

@@ -147,6 +147,21 @@ every table a second time, so a query can only see the organisation it runs for.
 not apply to superusers or roles with `BYPASSRLS`, so connect as an ordinary role like the one
 above; the server warns at start-up if it can't rely on it.
 
+One server can host several organisations that never see each other's people, projects, keys or
+usage. The operator adds one with a sign-up link for its first admin (a new account; one account in
+several organisations comes later):
+
+```bash
+vmax server org create acme --name "Acme Robotics" --admin lead@acme.com
+vmax server org list
+vmax server add-user dev.kumar --org acme     # --org works with add-user, reset-password,
+vmax server status --org acme                 # set-key, disable-user and status
+```
+
+Each organisation's provider and Git keys are encrypted with its own data key, which is itself
+encrypted with the master key. Keys stored by earlier versions move to the data key on the first
+start of 0.21.
+
 **Upgrading from 0.19 or earlier.** Install the new version and restart; nothing else to do. On
 first start the server copies `vmax.db` to `vmax.db.pre-k`, then, in one transaction, puts
 everything into one organisation: settings, accounts (with their roles, key modes, budgets and
@@ -220,10 +235,25 @@ whether this is enforced.
 
 ## What admins control
 
-**People.** Invite (one-time sign-up link, 3 days), change role (member or admin), disable (signs
-them out and stops their sandbox at once), make a password link (24 hours; signs out every
-browser), stop a running session. The last active admin can't be demoted or disabled. The
-organisation's owner (its first admin) is an admin whose role can't be changed.
+**People.** Invite (one-time sign-up link, 3 days), change role, disable (signs them out and stops
+their sandbox at once), make a password link (24 hours; signs out every browser), stop a running
+session. The last active admin can't be demoted or disabled. Roles:
+
+| Role | Can |
+|---|---|
+| Owner | Everything an admin can. The organisation's first admin; the role can't be changed |
+| Admin | Manage people, teams, projects' sharing, keys, budgets, policy; see all usage |
+| Member | Work in their own projects; read projects shared with them; manage their own keys and terminals |
+| Viewer | Read projects shared with them. No sandbox, no terminal sign-in, no model calls |
+
+**Teams and projects.** Every folder in someone's workspace is a project they own, private at
+first. The owner (or an admin) can share it with a team or with the whole organisation, and record
+its repository. People who can read a project see its conversations; only the owner works in the
+folder. Admins manage every project's sharing on the Projects tab, but read a project's
+conversations only when it is shared with them. People share with teams they are in; admins with
+any team. Deleting a team makes the projects shared with it private again. The same through the
+API: `GET /api/projects` (yours and those shared with you), `GET`/`PATCH`/`DELETE
+/api/projects/{id}`, and `/api/admin/teams` for admins.
 
 **Who pays for model calls.** Per person: *Organisation* (the organisation's key, within a monthly
 budget) or *Their own* (the person adds their own key in Settings; no budget). The default for new
@@ -262,7 +292,7 @@ vmax server set-key openai  < key.txt
 | Concern | How V-max Server handles it |
 |---|---|
 | One person reading another's files | Each sandbox has its own mount, PID, IPC and UTS namespaces and sees only that person's `work` and `home`. The data folder, other people's folders and the host's home folders are not mounted |
-| The agent reading API keys | Keys are encrypted in the database (or in the server's environment) and never enter a sandbox. Inside, providers point at the gateway with a token that only works on this server, for that person, within their budget and the model allowlist, and dies with the sandbox. The token is passed in the environment, not on a command line |
+| The agent reading API keys | Keys are encrypted in the database with the organisation's data key (or in the server's environment) and never enter a sandbox. Inside, providers point at the gateway with a token that only works on this server, for that person, within their budget and the model allowlist, and dies with the sandbox. The token is passed in the environment, not on a command line |
 | Changing the rules from inside | The policy file is read-only in the sandbox; the relay refuses methods and modes the server doesn't allow (`auth/login`, `shutdown`, bypass unless enabled) and pins every working folder inside `/work`; spend is counted outside the sandbox |
 | Stolen sessions and cross-site attacks | Random session cookies stored only as hashes, HttpOnly + SameSite=Strict (+ Secure on https); state-changing calls need an `X-Vmax` header and a same-site Origin; the WebSocket checks Origin; strict CSP with no inline script; no framing by other sites |
 | Password guessing | Argon2id hashes; 5 failed tries per username (and 25 per address) lock sign-in with growing delays; unknown usernames take as long as wrong passwords |

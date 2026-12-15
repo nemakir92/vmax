@@ -285,6 +285,10 @@ impl Runner {
                     }
                 }
                 let project = p["project"].as_str().unwrap_or("").to_string();
+                // A folder someone works in is a project of theirs.
+                if !project.is_empty() {
+                    db.ensure_project(&self.org, self.user, &project)?;
+                }
                 p["cwd"] = json!(sandbox_cwd(&project));
                 Ok(())
             }
@@ -1032,6 +1036,12 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let db = super::super::db::sqlite::Sqlite::open(&d.path().join("t.db")).unwrap();
         let org = db.home_org().unwrap();
+        // The runner below works for account 1.
+        assert_eq!(
+            db.create_user(&org, "ana", "", "member", "h", "org")
+                .unwrap(),
+            1
+        );
         let pol = Policy {
             allowed_modes: vec!["default".into(), "plan".into()],
             allowed_models: vec![],

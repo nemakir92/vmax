@@ -6,8 +6,8 @@
 //! then moved into one organisation in a single transaction.
 
 use super::{
-    new_id, now, title_from, valid_username, Account, Call, Invite, MemberPatch, Org, OrgScope,
-    Store, User,
+    new_id, now, team_name, title_from, valid_username, Account, Call, Invite, MemberPatch, Org,
+    OrgScope, Project, ProjectPatch, SealedKey, Store, Team, User,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -16,9 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// The schema version this build writes.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
-const V1: &str = r#"
+pub(crate) const V1: &str = r#"
 CREATE TABLE IF NOT EXISTS organisations (
   id TEXT PRIMARY KEY,
   slug TEXT NOT NULL UNIQUE,
@@ -129,6 +129,40 @@ CREATE TABLE IF NOT EXISTS admin_log (
 CREATE INDEX IF NOT EXISTS admin_log_org ON admin_log(org_id, id);
 "#;
 
+/// Projects, teams and per-organisation data keys (K2).
+const V2: &str = r#"
+ALTER TABLE organisations ADD COLUMN dek_nonce BLOB;
+ALTER TABLE organisations ADD COLUMN dek_ct BLOB;
+ALTER TABLE keys ADD COLUMN wrap INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE conversations ADD COLUMN project_id TEXT;
+CREATE INDEX IF NOT EXISTS conversations_project ON conversations(org_id, project_id);
+CREATE TABLE IF NOT EXISTS teams (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  created INTEGER NOT NULL,
+  UNIQUE (org_id, name)
+);
+CREATE TABLE IF NOT EXISTS team_members (
+  org_id TEXT NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+  team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  PRIMARY KEY (team_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+  owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  visibility TEXT NOT NULL DEFAULT 'private',
+  team_id TEXT REFERENCES teams(id) ON DELETE SET NULL,
+  repo_url TEXT NOT NULL DEFAULT '',
+  default_branch TEXT NOT NULL DEFAULT '',
+  created INTEGER NOT NULL,
+  UNIQUE (org_id, owner_id, name)
+);
+"#;
+
 /// Tables that existed before organisations.
 const LEGACY_TABLES: [&str; 8] = [
     "users",
@@ -199,6 +233,23 @@ fn member_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
         created: r.get(7)?,
         last_login: r.get(8)?,
         org: OrgScope::checked(r.get(9)?),
+    })
+}
+
+const PROJECT: &str = "SELECT p.id, p.name, p.owner_id, u.username, p.visibility, p.team_id, \
+                       p.repo_url, p.default_branch, p.created FROM projects p JOIN users u ON u.id = p.owner_id";
+
+fn project_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
+    Ok(Project {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        owner: r.get(2)?,
+        owner_name: r.get(3)?,
+        visibility: r.get(4)?,
+        team_id: r.get(5)?,
+        repo_url: r.get(6)?,
+        default_branch: r.get(7)?,
+        created: r.get(8)?,
     })
 }
 
@@ -324,7 +375,7 @@ fn upgrade_legacy(c: &mut Connection, path: &Path) -> Result<()> {
         if bad > 0 {
             bail!("{bad} rows point at missing accounts or organisations");
         }
-        tx.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
+        tx.execute_batch("PRAGMA user_version=1;")?;
         tx.commit()?;
         Ok(())
     })();
@@ -351,13 +402,20 @@ impl Sqlite {
                 path.display()
             );
         }
+        let mut version = version;
         if version == 0 && table_exists(&c, "users")? {
             upgrade_legacy(&mut c, path)?;
-        } else if version == 0 {
-            let tx = c.transaction()?;
-            tx.execute_batch(V1)?;
-            tx.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
-            tx.commit()?;
+            version = 1;
+        }
+        // Numbered steps, each in its own transaction.
+        for (v, sql) in [(1, V1), (2, V2)] {
+            if version < v {
+                let tx = c.transaction()?;
+                tx.execute_batch(sql)?;
+                tx.execute_batch(&format!("PRAGMA user_version={v};"))?;
+                tx.commit()?;
+                version = v;
+            }
         }
         ensure_home_org(&c)?;
         #[cfg(unix)]
@@ -486,6 +544,51 @@ impl Store for Sqlite {
                 })
             },
         )?)
+    }
+
+    fn orgs(&self) -> Result<Vec<Org>> {
+        let c = self.c();
+        let mut st =
+            c.prepare("SELECT id, slug, name, created FROM organisations ORDER BY created, id")?;
+        let v = st
+            .query_map([], |r| {
+                Ok(Org {
+                    id: r.get(0)?,
+                    slug: r.get(1)?,
+                    name: r.get(2)?,
+                    created: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
+    }
+
+    fn org_by_slug(&self, slug: &str) -> Result<Option<OrgScope>> {
+        Ok(self
+            .c()
+            .query_row("SELECT id FROM organisations WHERE slug=?1", [slug], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .map(OrgScope::checked))
+    }
+
+    fn org_dek(&self, s: &OrgScope) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        Ok(self
+            .c()
+            .query_row(
+                "SELECT dek_nonce, dek_ct FROM organisations WHERE id=?1 AND dek_ct IS NOT NULL",
+                [s.id()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    fn set_org_dek(&self, s: &OrgScope, nonce: &[u8], ct: &[u8]) -> Result<bool> {
+        Ok(self.c().execute(
+            "UPDATE organisations SET dek_nonce=?1, dek_ct=?2 WHERE id=?3 AND dek_ct IS NULL",
+            params![nonce, ct, s.id()],
+        )? > 0)
     }
 
     fn rename_org(&self, s: &OrgScope, name: &str) -> Result<()> {
@@ -929,26 +1032,70 @@ impl Store for Sqlite {
         provider: &str,
         nonce: &[u8],
         ct: &[u8],
+        wrap: i32,
         hint: &str,
     ) -> Result<()> {
         self.c().execute(
-            "INSERT INTO keys(org_id, owner, provider, nonce, ct, hint, updated) VALUES(?1,?2,?3,?4,?5,?6,?7) \
+            "INSERT INTO keys(org_id, owner, provider, nonce, ct, wrap, hint, updated) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) \
              ON CONFLICT(org_id, owner, provider) DO UPDATE SET nonce=excluded.nonce, ct=excluded.ct, \
-             hint=excluded.hint, updated=excluded.updated",
-            params![s.id(), owner, provider, nonce, ct, hint, now()],
+             wrap=excluded.wrap, hint=excluded.hint, updated=excluded.updated",
+            params![s.id(), owner, provider, nonce, ct, wrap, hint, now()],
         )?;
         Ok(())
     }
 
-    fn key(&self, s: &OrgScope, owner: i64, provider: &str) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    fn key(&self, s: &OrgScope, owner: i64, provider: &str) -> Result<Option<SealedKey>> {
         Ok(self
             .c()
             .query_row(
-                "SELECT nonce, ct FROM keys WHERE org_id=?1 AND owner=?2 AND provider=?3",
+                "SELECT nonce, ct, wrap FROM keys WHERE org_id=?1 AND owner=?2 AND provider=?3",
                 params![s.id(), owner, provider],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| {
+                    Ok(SealedKey {
+                        nonce: r.get(0)?,
+                        ct: r.get(1)?,
+                        wrap: r.get(2)?,
+                    })
+                },
             )
             .optional()?)
+    }
+
+    fn unwrapped_keys(&self, s: &OrgScope) -> Result<Vec<(i64, String, SealedKey)>> {
+        let c = self.c();
+        let mut st = c.prepare(
+            "SELECT owner, provider, nonce, ct, wrap FROM keys WHERE org_id=?1 AND wrap=0",
+        )?;
+        let v = st
+            .query_map([s.id()], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    SealedKey {
+                        nonce: r.get(2)?,
+                        ct: r.get(3)?,
+                        wrap: r.get(4)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
+    }
+
+    fn rewrap_key(
+        &self,
+        s: &OrgScope,
+        owner: i64,
+        provider: &str,
+        old_nonce: &[u8],
+        nonce: &[u8],
+        ct: &[u8],
+        wrap: i32,
+    ) -> Result<bool> {
+        Ok(self.c().execute(
+            "UPDATE keys SET nonce=?1, ct=?2, wrap=?3 WHERE org_id=?4 AND owner=?5 AND provider=?6 AND nonce=?7",
+            params![nonce, ct, wrap, s.id(), owner, provider, old_nonce],
+        )? > 0)
     }
 
     fn drop_key(&self, s: &OrgScope, owner: i64, provider: &str) -> Result<bool> {
@@ -1045,7 +1192,8 @@ impl Store for Sqlite {
 
     fn upsert_conversation(&self, s: &OrgScope, user: i64, id: &str, project: &str) {
         let _ = self.c().execute(
-            "INSERT INTO conversations(org_id, id, user_id, project, created, updated) VALUES(?1,?2,?3,?4,?5,?5) \
+            "INSERT INTO conversations(org_id, id, user_id, project, project_id, created, updated) \
+             VALUES(?1,?2,?3,?4,(SELECT id FROM projects WHERE org_id=?1 AND owner_id=?3 AND name=?4),?5,?5) \
              ON CONFLICT(org_id, user_id, id) DO UPDATE SET updated=excluded.updated",
             params![s.id(), id, user, project, now()],
         );
@@ -1103,6 +1251,273 @@ impl Store for Sqlite {
             .optional()
             .ok()
             .flatten()
+    }
+
+    // ── teams ──
+
+    fn create_team(&self, s: &OrgScope, name: &str) -> Result<String> {
+        let name = team_name(name)?;
+        let id = new_id();
+        self.c()
+            .execute(
+                "INSERT INTO teams(id, org_id, name, created) VALUES(?1, ?2, ?3, ?4)",
+                params![id, s.id(), name, now()],
+            )
+            .map_err(|e| {
+                if is_constraint(&e) {
+                    anyhow!("there is already a team called '{name}'")
+                } else {
+                    e.into()
+                }
+            })?;
+        Ok(id)
+    }
+
+    fn teams(&self, s: &OrgScope) -> Result<Vec<Team>> {
+        let c = self.c();
+        let mut st = c.prepare(
+            "SELECT id, name, created FROM teams WHERE org_id=?1 ORDER BY name COLLATE NOCASE",
+        )?;
+        let mut v = st
+            .query_map([s.id()], |r| {
+                Ok(Team {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    members: vec![],
+                    created: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut st = c.prepare(
+            "SELECT team_id, user_id FROM team_members WHERE org_id=?1 ORDER BY user_id",
+        )?;
+        let rows = st
+            .query_map([s.id()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (t, u) in rows {
+            if let Some(team) = v.iter_mut().find(|x| x.id == t) {
+                team.members.push(u);
+            }
+        }
+        Ok(v)
+    }
+
+    fn rename_team(&self, s: &OrgScope, id: &str, name: &str) -> Result<bool> {
+        let name = team_name(name)?;
+        Ok(self
+            .c()
+            .execute(
+                "UPDATE teams SET name=?1 WHERE org_id=?2 AND id=?3",
+                params![name, s.id(), id],
+            )
+            .map_err(|e| {
+                if is_constraint(&e) {
+                    anyhow!("there is already a team called '{name}'")
+                } else {
+                    e.into()
+                }
+            })?
+            > 0)
+    }
+
+    fn delete_team(&self, s: &OrgScope, id: &str) -> Result<bool> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        tx.execute(
+            "UPDATE projects SET visibility='private', team_id=NULL WHERE org_id=?1 AND team_id=?2",
+            params![s.id(), id],
+        )?;
+        tx.execute(
+            "DELETE FROM team_members WHERE org_id=?1 AND team_id=?2",
+            params![s.id(), id],
+        )?;
+        let n = tx.execute(
+            "DELETE FROM teams WHERE org_id=?1 AND id=?2",
+            params![s.id(), id],
+        )?;
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    fn set_team_members(&self, s: &OrgScope, id: &str, members: &[i64]) -> Result<bool> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        let found: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM teams WHERE org_id=?1 AND id=?2",
+            params![s.id(), id],
+            |r| r.get(0),
+        )?;
+        if found == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "DELETE FROM team_members WHERE org_id=?1 AND team_id=?2",
+            params![s.id(), id],
+        )?;
+        for u in members {
+            let member: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM memberships WHERE org_id=?1 AND user_id=?2",
+                params![s.id(), u],
+                |r| r.get(0),
+            )?;
+            if member == 0 {
+                bail!("no such member: {u}");
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO team_members(org_id, team_id, user_id) VALUES(?1, ?2, ?3)",
+                params![s.id(), id, u],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn teams_of(&self, s: &OrgScope, user: i64) -> Result<Vec<String>> {
+        let c = self.c();
+        let mut st =
+            c.prepare("SELECT team_id FROM team_members WHERE org_id=?1 AND user_id=?2")?;
+        let v = st
+            .query_map(params![s.id(), user], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
+    }
+
+    // ── projects ──
+
+    fn ensure_project(&self, s: &OrgScope, owner: i64, name: &str) -> Result<Project> {
+        if name.is_empty() || name.len() > 64 {
+            bail!("bad project name");
+        }
+        {
+            let c = self.c();
+            c.execute(
+                "INSERT OR IGNORE INTO projects(id, org_id, owner_id, name, created) \
+                 SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS \
+                   (SELECT 1 FROM memberships WHERE org_id=?2 AND user_id=?3)",
+                params![new_id(), s.id(), owner, name, now()],
+            )?;
+            // Conversations started before the record existed join it.
+            c.execute(
+                "UPDATE conversations SET project_id = (SELECT id FROM projects WHERE org_id=?1 AND owner_id=?2 AND name=?3) \
+                 WHERE org_id=?1 AND user_id=?2 AND project=?3 AND project_id IS NULL",
+                params![s.id(), owner, name],
+            )?;
+        }
+        self.c()
+            .query_row(
+                &format!("{PROJECT} WHERE p.org_id=?1 AND p.owner_id=?2 AND p.name=?3"),
+                params![s.id(), owner, name],
+                project_from,
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("no such member"))
+    }
+
+    fn project(&self, s: &OrgScope, id: &str) -> Result<Option<Project>> {
+        Ok(self
+            .c()
+            .query_row(
+                &format!("{PROJECT} WHERE p.org_id=?1 AND p.id=?2"),
+                params![s.id(), id],
+                project_from,
+            )
+            .optional()?)
+    }
+
+    fn projects(&self, s: &OrgScope) -> Result<Vec<Project>> {
+        let c = self.c();
+        let mut st = c.prepare(&format!(
+            "{PROJECT} WHERE p.org_id=?1 ORDER BY p.name COLLATE NOCASE, u.username"
+        ))?;
+        let v = st
+            .query_map([s.id()], project_from)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
+    }
+
+    fn update_project(&self, s: &OrgScope, id: &str, p: &ProjectPatch) -> Result<bool> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        let found: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM projects WHERE org_id=?1 AND id=?2",
+            params![s.id(), id],
+            |r| r.get(0),
+        )?;
+        if found == 0 {
+            return Ok(false);
+        }
+        if let Some(Some(t)) = &p.team_id {
+            let ok: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM teams WHERE org_id=?1 AND id=?2",
+                params![s.id(), t],
+                |r| r.get(0),
+            )?;
+            if ok == 0 {
+                bail!("no such team");
+            }
+        }
+        let set = |col: &str, v: &dyn rusqlite::ToSql| -> Result<()> {
+            tx.execute(
+                &format!("UPDATE projects SET {col}=?1 WHERE org_id=?2 AND id=?3"),
+                params![v, s.id(), id],
+            )?;
+            Ok(())
+        };
+        if let Some(t) = &p.team_id {
+            set("team_id", t)?;
+        }
+        if let Some(v) = &p.visibility {
+            set("visibility", v)?;
+        }
+        if let Some(r) = &p.repo_url {
+            set("repo_url", r)?;
+        }
+        if let Some(b) = &p.default_branch {
+            set("default_branch", b)?;
+        }
+        let (vis, team): (String, Option<String>) = tx.query_row(
+            "SELECT visibility, team_id FROM projects WHERE org_id=?1 AND id=?2",
+            params![s.id(), id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if vis == "team" && team.is_none() {
+            bail!("choose the team to share the project with");
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn delete_project(&self, s: &OrgScope, id: &str) -> Result<bool> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        tx.execute(
+            "UPDATE conversations SET project_id=NULL WHERE org_id=?1 AND project_id=?2",
+            params![s.id(), id],
+        )?;
+        let n = tx.execute(
+            "DELETE FROM projects WHERE org_id=?1 AND id=?2",
+            params![s.id(), id],
+        )?;
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    fn project_conversations(&self, s: &OrgScope, project: &str) -> Result<Vec<Value>> {
+        self.rows(
+            "SELECT c.id, c.title, u.username, c.created, c.updated FROM conversations c \
+             JOIN users u ON u.id = c.user_id \
+             WHERE c.org_id=?1 AND c.project_id=?2 ORDER BY c.updated DESC LIMIT 200",
+            params![s.id(), project],
+            |r| {
+                Ok(
+                    json!({"id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?,
+                          "user": r.get::<_, String>(2)?, "created": r.get::<_, i64>(3)?,
+                          "updated": r.get::<_, i64>(4)?}),
+                )
+            },
+        )
     }
 
     // ── audit log ──

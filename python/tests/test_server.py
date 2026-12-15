@@ -212,6 +212,18 @@ class Server(unittest.TestCase):
         r = w2.call("session/history", {"sessionId": sid})
         self.assertTrue(any(b.get("text") == "hello there" for m in r["result"]["messages"] for b in m["content"]))
         w2.close()
+        # Working in a folder (here made on disk, as from inside the sandbox) makes it a project
+        # of theirs, holding its conversations.
+        os.makedirs(os.path.join(self.data, "users", str(self.user_id("chat")), "work", "notes"))
+        w3 = self.ws(h)
+        sid = w3.call("session/create", {"project": "notes"})["result"]["sessionId"]
+        self.turn(w3, sid, "first note")
+        w3.close()
+        _, p = h.req("GET", "/api/projects")
+        notes = next(x for x in p["projects"] if x["name"] == "notes")
+        self.assertEqual((notes["owner"], notes["visibility"]), ("chat", "private"))
+        _, d = h.req("GET", f"/api/projects/{notes['id']}")
+        self.assertEqual([c["title"] for c in d["conversations"]], ["first note"])
 
     def test_relay_refuses_what_the_server_does_not_allow(self):
         h = self.member("rules")

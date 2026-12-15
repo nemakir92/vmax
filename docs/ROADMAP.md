@@ -88,8 +88,8 @@ foundations in four releases:
 | Release | Contents | Status |
 |---|---|---|
 | K1 (v0.20) | Storage layer with organisations and memberships; SQLite and Postgres (row-level security); in-place upgrade | Shipped |
-| K2 | Projects as records, teams and roles (viewer), per-organisation data keys, cross-tenant test suite | Next |
-| K3 | API v1 with organisation API keys and an OpenAPI description; the web app moves onto it | Planned |
+| K2 (v0.21) | Projects as records with team or organisation sharing, teams, the viewer role, per-organisation data keys, several organisations per server, cross-tenant test suite | Shipped |
+| K3 | API v1 with organisation API keys and an OpenAPI description; the web app moves onto it | Next |
 | K4 | Runner interface with a Docker runner, `docker compose` install, `saas` profile (invited organisations) | Planned |
 
 ## Phase 2: richer local agent

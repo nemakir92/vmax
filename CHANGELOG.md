@@ -3,6 +3,24 @@
 All notable changes. Versions follow [semantic versioning](https://semver.org); before 1.0, minor
 versions may change behaviour.
 
+## 0.21.0
+**V-max Server: projects, teams, viewers and several organisations (Project K, step 2)**
+- Projects are records: every folder in someone's workspace is a project they own, private at
+  first. Owners and admins share a project with a team or the whole organisation and record its
+  repository; people it is shared with see its conversations. New admin tabs: **Teams** and
+  **Projects**. Folders from earlier versions are registered on the first start.
+- A **viewer** role: reads what is shared with them, but starts no sandbox, connects no terminal and
+  calls no model.
+- Several organisations on one server: `vmax server org create <slug> --name … --admin …` and
+  `vmax server org list`; `--org <slug>` on `add-user`, `reset-password`, `set-key`,
+  `disable-user` and `status`.
+- Each organisation has its own data key for provider and Git keys, encrypted with the master key;
+  a key copied into another organisation's rows doesn't decrypt. Existing keys move over on the
+  first start.
+- A cross-tenant test suite: every endpoint that takes an id, called with another organisation's
+  ids, answers exactly as for an id that doesn't exist and changes nothing. It runs on SQLite and
+  Postgres.
+
 ## 0.20.0
 **V-max Server: organisations and Postgres (Project K, step 1)**
 - Every record on a V-max Server now belongs to an organisation, and the storage layer won't run a

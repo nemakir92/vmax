@@ -1,10 +1,12 @@
 //! Secrets for V-max Server: the master key that encrypts provider keys at rest, random tokens,
 //! token hashing and password hashing.
 //!
-//! * Provider keys are encrypted with AES-256-GCM under a 32-byte master key kept in
-//!   `<data>/master.key` (mode 0600) or given in `VMAX_SERVER_MASTER_KEY` (base64). The provider
-//!   name and owner are bound in as associated data, so a ciphertext can't be moved to another
-//!   account or provider.
+//! * Each organisation has its own 32-byte data key, kept encrypted (AES-256-GCM) under the
+//!   master key, which lives in `<data>/master.key` (mode 0600) or `VMAX_SERVER_MASTER_KEY`
+//!   (base64). Provider keys are encrypted under their organisation's data key, with the
+//!   organisation, owner and provider bound in as associated data, so a ciphertext can't be moved
+//!   to another organisation, account or provider. Keys stored before data keys existed are under
+//!   the master key directly (bound to owner and provider) until the server re-wraps them.
 //! * Browser-session and invite tokens are 256-bit random values; only their SHA-256 is stored.
 //! * Passwords are hashed with Argon2id.
 
@@ -47,6 +49,8 @@ impl Vault {
         })
     }
 
+    /// How keys were stored before data keys (now only for reading old rows, and in tests).
+    #[cfg(test)]
     pub fn seal(&self, owner: i64, provider: &str, secret: &str) -> Result<(Vec<u8>, Vec<u8>)> {
         let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
         let aad = format!("vmax-key:{owner}:{provider}");
@@ -84,6 +88,106 @@ impl Vault {
                 },
             )
             .map_err(|_| anyhow!("a stored key could not be decrypted (wrong master key?)"))?;
+        Ok(String::from_utf8(pt)?)
+    }
+}
+
+impl Vault {
+    /// A new data key for an organisation: (nonce, wrapped key, the key).
+    pub fn new_data_key(&self, org: &str) -> Result<(Vec<u8>, Vec<u8>, DataKey)> {
+        let raw = Aes256Gcm::generate_key(OsRng);
+        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+        let aad = format!("vmax-dek:{org}");
+        let ct = self
+            .cipher
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: raw.as_slice(),
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| anyhow!("encryption failed"))?;
+        Ok((
+            nonce.to_vec(),
+            ct,
+            DataKey {
+                cipher: Aes256Gcm::new(&raw),
+                org: org.to_string(),
+            },
+        ))
+    }
+
+    /// Unwraps an organisation's data key.
+    pub fn open_data_key(&self, org: &str, nonce: &[u8], ct: &[u8]) -> Result<DataKey> {
+        if nonce.len() != 12 {
+            bail!("bad nonce");
+        }
+        let aad = format!("vmax-dek:{org}");
+        let raw = self
+            .cipher
+            .decrypt(
+                Nonce::from_slice(nonce),
+                Payload {
+                    msg: ct,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| {
+                anyhow!("the organisation's data key could not be decrypted (wrong master key?)")
+            })?;
+        if raw.len() != 32 {
+            bail!("bad data key");
+        }
+        Ok(DataKey {
+            cipher: Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&raw)),
+            org: org.to_string(),
+        })
+    }
+}
+
+/// One organisation's data key.
+pub struct DataKey {
+    cipher: Aes256Gcm,
+    org: String,
+}
+
+impl DataKey {
+    fn aad(&self, owner: i64, provider: &str) -> String {
+        format!("vmax-key2:{}:{owner}:{provider}", self.org)
+    }
+
+    pub fn seal(&self, owner: i64, provider: &str, secret: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+        let aad = self.aad(owner, provider);
+        let ct = self
+            .cipher
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: secret.as_bytes(),
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| anyhow!("encryption failed"))?;
+        Ok((nonce.to_vec(), ct))
+    }
+
+    pub fn open(&self, owner: i64, provider: &str, nonce: &[u8], ct: &[u8]) -> Result<String> {
+        if nonce.len() != 12 {
+            bail!("bad nonce");
+        }
+        let aad = self.aad(owner, provider);
+        let pt = self
+            .cipher
+            .decrypt(
+                Nonce::from_slice(nonce),
+                Payload {
+                    msg: ct,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| anyhow!("a stored key could not be decrypted"))?;
         Ok(String::from_utf8(pt)?)
     }
 }
@@ -202,6 +306,29 @@ mod tests {
         let v2 = Vault::open(d.path()).unwrap();
         assert!(v2.open_secret(7, "anthropic", &n, &c).is_ok());
         assert_eq!(hint("sk-secret-1234"), "…1234");
+    }
+
+    #[test]
+    fn data_keys_are_bound_to_their_organisation() {
+        let d = tempfile::tempdir().unwrap();
+        let v = Vault::open(d.path()).unwrap();
+        let (n, c, dk) = v.new_data_key("org-a").unwrap();
+        let (kn, kc) = dk.seal(0, "anthropic", "sk-a").unwrap();
+        // The wrapped key opens only for its organisation, and only with this master key.
+        assert!(v.open_data_key("org-b", &n, &c).is_err());
+        let again = v.open_data_key("org-a", &n, &c).unwrap();
+        assert_eq!(again.open(0, "anthropic", &kn, &kc).unwrap(), "sk-a");
+        assert!(again.open(1, "anthropic", &kn, &kc).is_err());
+        assert!(again.open(0, "openai", &kn, &kc).is_err());
+        // A provider key copied into another organisation's rows does not open there.
+        let (bn, bc, other) = v.new_data_key("org-b").unwrap();
+        let _ = (bn, bc);
+        assert!(other.open(0, "anthropic", &kn, &kc).is_err());
+        let d2 = tempfile::tempdir().unwrap();
+        assert!(Vault::open(d2.path())
+            .unwrap()
+            .open_data_key("org-a", &n, &c)
+            .is_err());
     }
 
     #[test]

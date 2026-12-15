@@ -162,13 +162,9 @@ pub async fn proxy(
         );
     };
     st.touch();
-    let token = match st.db.key(&org, user.id, &key_name(&gh.host)) {
-        Ok(Some((n, c))) => st
-            .vault
-            .open_secret(user.id, &key_name(&gh.host), &n, &c)
-            .ok(),
-        _ => None,
-    };
+    let token = super::keys::load(&*st.db, &st.vault, &org, user.id, &key_name(&gh.host))
+        .ok()
+        .flatten();
     let url = format!(
         "{}/{}{}{}",
         gh.base(),

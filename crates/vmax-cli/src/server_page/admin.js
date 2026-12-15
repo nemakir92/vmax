@@ -92,7 +92,7 @@
       tile("Active now", s.active_runners + " / " + s.max_runners, "sandboxes running"),
       tile("Spend this month", money(month), nf.format(calls) + " model calls"),
       tile("Org keys", data.providers.filter((p) => p.org_key || p.env_key).length + " set", "of " + data.providers.filter((p) => p.key_required).length + " providers that need one"));
-    ({ people, keys, settings, usage, ops, log })[tab]();
+    ({ people, teams, projects: projectsTab, keys, settings, usage, ops, log })[tab]();
   }
   function tile(label, value, sub) {
     return h("div", { class: "tile" }, h("div", { class: "l" }, label), h("div", { class: "v" }, value), h("div", { class: "l" }, sub));
@@ -104,7 +104,7 @@
     const box = $("tab-people");
     const sso = data.server.sso;
     const uname = h("input", { placeholder: sso ? "name@" + sso.allowed_domains[0] : "username", "aria-label": "Username", autocomplete: "off" });
-    const role = h("select", { "aria-label": "Role" }, h("option", { value: "member" }, "Member"), h("option", { value: "admin" }, "Admin"));
+    const role = h("select", { "aria-label": "Role" }, h("option", { value: "member" }, "Member"), h("option", { value: "admin" }, "Admin"), h("option", { value: "viewer" }, "Viewer"));
     const invite = h("div", { class: "panel" }, h("h2", {}, sso ? "Add someone" : "Invite someone"),
       sso ? h("p", { class: "muted note" }, sso.auto_create
         ? "Anyone with a company account (" + sso.allowed_domains.join(", ") + ") can sign in; adding them here is only needed to make someone an admin ahead of time."
@@ -122,7 +122,7 @@
         disabled: u.key_mode === "own" });
       budget.addEventListener("change", () => act(() => api("PATCH", "/api/admin/users/" + u.id, { budget_usd: budget.value === "" ? null : Number(budget.value) }), "Budget saved"));
       const roleSel = h("select", { "aria-label": "Role of " + u.username, onchange: (e) => act(() => api("PATCH", "/api/admin/users/" + u.id, { role: e.target.value }), "Role changed") },
-        h("option", { value: "member" }, "Member"), h("option", { value: "admin" }, "Admin"));
+        h("option", { value: "member" }, "Member"), h("option", { value: "admin" }, "Admin"), h("option", { value: "viewer" }, "Viewer"));
       roleSel.value = u.role;
       // The owner's role is fixed (they can also delete the organisation, later).
       const roleCell = u.role === "owner" ? h("span", { class: "tag on", title: "The organisation's owner" }, "Owner") : roleSel;
@@ -166,6 +166,76 @@
           h("tbody", {}, rows)),
         h("p", { class: "muted note" }, "Budgets cap spend on the organisation's keys per calendar month (UTC). Leave empty to use the default (Settings). People on their own keys have no budget.")),
       inv);
+  }
+
+  // ── teams ──
+  async function teams() {
+    const box = $("tab-teams");
+    let t;
+    try { t = await api("GET", "/api/admin/teams"); } catch (e) { put(box, h("p", { class: "err" }, e.message)); return; }
+    if (tab !== "teams") return;
+    const name = h("input", { placeholder: "Team name", maxlength: "60", "aria-label": "New team name" });
+    const create = h("div", { class: "panel" }, h("h2", {}, "New team"),
+      h("p", { class: "muted note" }, "Teams group people so a project can be shared with them. People share projects with teams they are in; admins with any team."),
+      h("div", { class: "row" }, name, h("button", { class: "btn", onclick: () => act(() => api("POST", "/api/admin/teams", { name: name.value.trim() }), "Team created") }, "Create")));
+    const people = data.users.filter((u) => u.active || false);
+    const panels = t.teams.map((team) => {
+      const boxes = people.map((u) => {
+        const c = h("input", { type: "checkbox", value: String(u.id) });
+        c.checked = team.members.includes(u.id);
+        return h("label", { class: "check" }, c, u.name || u.username);
+      });
+      const rename = h("input", { value: team.name, maxlength: "60", "aria-label": "Name of the team " + team.name });
+      const save = h("button", { class: "btn small", onclick: () => act(() => api("PATCH", "/api/admin/teams/" + team.id, {
+        name: rename.value.trim(),
+        members: boxes.map((l) => l.querySelector("input")).filter((c) => c.checked).map((c) => Number(c.value)),
+      }), "Team saved") }, "Save");
+      const del = h("button", { class: "btn ghost small", onclick: () => {
+        if (!confirm("Delete the team " + team.name + "? Projects shared with it become private.")) return;
+        act(() => api("DELETE", "/api/admin/teams/" + team.id), "Team deleted");
+      } }, "Delete");
+      return h("div", { class: "panel" }, h("div", { class: "row" }, rename, save, del),
+        h("div", { class: "muted" }, team.members.length + " member" + (team.members.length === 1 ? "" : "s")), boxes);
+    });
+    put(box, create, panels.length ? panels : h("p", { class: "muted" }, "No teams yet."));
+  }
+
+  // ── projects ──
+  async function projectsTab() {
+    const box = $("tab-projects");
+    let p, t;
+    try { [p, t] = await Promise.all([api("GET", "/api/admin/projects"), api("GET", "/api/admin/teams")]); }
+    catch (e) { put(box, h("p", { class: "err" }, e.message)); return; }
+    if (tab !== "projects") return;
+    const rows = p.projects.map((pr) => {
+      const share = h("select", { "aria-label": "Who can see " + pr.name },
+        h("option", { value: "private" }, "Only " + pr.owner),
+        t.teams.map((team) => h("option", { value: "team:" + team.id }, "Team: " + team.name)),
+        h("option", { value: "org" }, "Everyone in " + data.org.name));
+      share.value = pr.visibility === "team" && pr.team_id ? "team:" + pr.team_id : pr.visibility;
+      share.addEventListener("change", () => {
+        const v = share.value;
+        const body = v.startsWith("team:") ? { visibility: "team", team_id: v.slice(5) } : { visibility: v };
+        act(() => api("PATCH", "/api/projects/" + pr.id, body), "Sharing changed");
+      });
+      const repo = h("input", { value: pr.repo_url, placeholder: "https://github.com/…", "aria-label": "Repository of " + pr.name });
+      repo.addEventListener("change", () => act(() => api("PATCH", "/api/projects/" + pr.id, { repo_url: repo.value.trim() }), "Repository saved"));
+      return h("tr", {},
+        h("td", {}, h("b", {}, pr.name)),
+        h("td", {}, pr.owner),
+        h("td", {}, share),
+        h("td", {}, repo),
+        h("td", { class: "muted" }, when(pr.created)),
+        h("td", {}, h("button", { class: "btn ghost small", onclick: () => {
+          if (!confirm("Remove the record of " + pr.name + "? The folder stays in " + pr.owner + "'s workspace.")) return;
+          act(() => api("DELETE", "/api/projects/" + pr.id), "Project removed");
+        } }, "Remove")));
+    });
+    put(box, h("div", { class: "panel" }, h("h2", {}, "Projects"),
+      h("p", { class: "muted" }, "Each folder in someone's workspace is a project. Shared projects show their conversations to the people they are shared with; only the owner works in the folder. Admins manage sharing here but read a project's conversations only when it is shared with them."),
+      p.projects.length
+        ? h("table", {}, h("thead", {}, h("tr", {}, ["Project", "Owner", "Shared with", "Repository", "Created", ""].map((x) => h("th", {}, x)))), h("tbody", {}, rows))
+        : h("p", { class: "muted" }, "No projects yet.")));
   }
 
   // ── keys ──

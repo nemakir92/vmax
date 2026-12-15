@@ -7,7 +7,7 @@ the landing page as the website (`web/`, `mkdocs.yml`, hosted from `deploy/site`
 
 ## Where things stand
 
-- **Current release: v0.20.0** on `main` (tag `v0.20.0`), including the AWS deployment (`deploy/aws`). V-max was
+- **Current release: v0.21.0** on `main` (tag `v0.21.0`), including the AWS deployment (`deploy/aws`). V-max was
   called **Ved** in v0.10–v0.12 and **Venus Code** up to v0.9.0; both renames were clean breaks (no settings migration). Everything listed in `CHANGELOG.md` is shipped.
 - Repository: https://github.com/nemakir92/vmax (public). Owner: `nemakir92`.
 - CI, Release and Docs workflows are green; GitHub Pages is on (source: GitHub Actions).
@@ -34,6 +34,7 @@ the landing page as the website (`web/`, `mkdocs.yml`, hosted from `deploy/site`
 | 0.12.x | Server on AWS (`deploy/aws`), single sign-on, `login --server`, Git proxy, internet allowlist, idle stop (first as `cloud-v` pre-releases, then merged into `main`) |
 | 0.13.0 | Renamed from Ved to V-max (command `vmax`, repo `nemakir92/vmax`), clean break |
 | 0.20.0 | Project K step 1 (K1): organisations and memberships in V-max Server, a `Store` trait (`server/db/`) over SQLite and Postgres (row-level security), in-place upgrade with `vmax.db.pre-k` backup |
+| 0.21.0 | K2: projects as records (sharing with teams or the organisation), teams, viewer role, `vmax server org`, per-organisation data keys (`server/keys.rs`), cross-tenant suite (`python/tests/test_server_tenants.py`) |
 | 0.9.0 | Monitoring (now V-max Ops): `vmax ops` web page, privacy-safe usage log, team view, richer audit/OTel records |
 
 ### Deliberately deferred

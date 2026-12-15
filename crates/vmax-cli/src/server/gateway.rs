@@ -194,6 +194,9 @@ pub async fn handle(
     }
     let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let model = req["model"].as_str().unwrap_or("").to_string();
+    if !user.can_run() {
+        return error(StatusCode::FORBIDDEN, "viewers can't call models");
+    }
     let rs = st.runtime_settings(&user.org);
     if !model_allowed(&rs.allowed_models, &provider, &model) {
         return error(
@@ -205,12 +208,9 @@ pub async fn handle(
     // Which key, and is there budget left?
     let key_mode = user.key_mode.clone();
     let owner = if key_mode == "own" { user.id } else { 0 };
-    let mut key = match st.db.key(&user.org, owner, &provider) {
-        Ok(Some((n, c))) => match st.vault.open_secret(owner, &provider, &n, &c) {
-            Ok(k) => Some(k),
-            Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-        },
-        _ => None,
+    let mut key = match super::keys::load(&*st.db, &st.vault, &user.org, owner, &provider) {
+        Ok(k) => k,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
     if key.is_none() && owner == 0 {
         // An organisation key may also come from the server's environment.

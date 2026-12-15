@@ -15,8 +15,9 @@
 //! waits, so other requests keep moving.
 
 use super::{
-    new_id, now, sqlite::check_setting_key, sqlite::check_slug, sqlite::org_name, title_from,
-    valid_id, valid_username, Account, Call, Invite, MemberPatch, Org, OrgScope, Store, User,
+    new_id, now, sqlite::check_setting_key, sqlite::check_slug, sqlite::org_name, team_name,
+    title_from, valid_id, valid_username, Account, Call, Invite, MemberPatch, Org, OrgScope,
+    Project, ProjectPatch, SealedKey, Store, Team, User,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
@@ -29,7 +30,7 @@ use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, Config, Row};
 
 /// Numbered migrations; each runs once, in order, in its own transaction.
-const MIGRATIONS: [(i32, &str); 1] = [(1, V1)];
+const MIGRATIONS: [(i32, &str); 2] = [(1, V1), (2, V2)];
 
 /// Tables whose rows belong to one organisation (row-level security on `org_id`).
 const ORG_TABLES: [&str; 8] = [
@@ -151,6 +152,43 @@ CREATE TABLE admin_log (
 CREATE INDEX admin_log_org ON admin_log(org_id, id);
 "#;
 
+/// Projects, teams and per-organisation data keys (K2).
+const V2: &str = r#"
+ALTER TABLE organisations ADD COLUMN dek_nonce BYTEA;
+ALTER TABLE organisations ADD COLUMN dek_ct BYTEA;
+ALTER TABLE keys ADD COLUMN wrap INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE conversations ADD COLUMN project_id TEXT;
+CREATE INDEX conversations_project ON conversations(org_id, project_id);
+CREATE TABLE teams (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  created BIGINT NOT NULL,
+  UNIQUE (org_id, name)
+);
+CREATE TABLE team_members (
+  org_id TEXT NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+  team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  PRIMARY KEY (team_id, user_id)
+);
+CREATE TABLE projects (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+  owner_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  visibility TEXT NOT NULL DEFAULT 'private',
+  team_id TEXT REFERENCES teams(id) ON DELETE SET NULL,
+  repo_url TEXT NOT NULL DEFAULT '',
+  default_branch TEXT NOT NULL DEFAULT '',
+  created BIGINT NOT NULL,
+  UNIQUE (org_id, owner_id, name)
+);
+"#;
+
+/// Tables added by each migration that need row-level security on `org_id`.
+const V2_ORG_TABLES: [&str; 3] = ["teams", "team_members", "projects"];
+
 /// Row-level security for one table: rows of the transaction's organisation, or every row in
 /// global mode.
 fn rls(table: &str, col: &str) -> String {
@@ -160,6 +198,31 @@ fn rls(table: &str, col: &str) -> String {
            USING ({col} = current_setting('vmax.org_id', true) OR current_setting('vmax.global', true) = 'on') \
            WITH CHECK ({col} = current_setting('vmax.org_id', true) OR current_setting('vmax.global', true) = 'on');"
     )
+}
+
+const PROJECT: &str = "SELECT p.id, p.name, p.owner_id, u.username, p.visibility, p.team_id, \
+                       p.repo_url, p.default_branch, p.created FROM projects p JOIN users u ON u.id = p.owner_id";
+
+fn project_from(r: &Row) -> Project {
+    Project {
+        id: r.get(0),
+        name: r.get(1),
+        owner: r.get(2),
+        owner_name: r.get(3),
+        visibility: r.get(4),
+        team_id: r.get(5),
+        repo_url: r.get(6),
+        default_branch: r.get(7),
+        created: r.get(8),
+    }
+}
+
+fn sealed_from(r: &Row, at: usize) -> SealedKey {
+    SealedKey {
+        nonce: r.get(at),
+        ct: r.get(at + 1),
+        wrap: r.get(at + 2),
+    }
 }
 
 const MEMBER: &str = "SELECT u.id, u.username, u.name, m.role, m.active, m.key_mode, m.budget_usd, \
@@ -414,6 +477,11 @@ impl Postgres {
                         c.batch_execute(&rls(t, "org_id")).await?;
                     }
                 }
+                if v == 2 {
+                    for t in V2_ORG_TABLES {
+                        c.batch_execute(&rls(t, "org_id")).await?;
+                    }
+                }
                 c.execute(
                     "INSERT INTO vmax_schema(version, applied) VALUES($1, $2)",
                     &[&v, &now()],
@@ -546,6 +614,53 @@ impl Store for Postgres {
                 created: r.get(3),
             })
         })
+    }
+
+    fn orgs(&self) -> Result<Vec<Org>> {
+        self.run(Mode::Global, async |c| {
+            Ok(c.query(
+                "SELECT id, slug, name, created FROM organisations ORDER BY created, id",
+                &[],
+            )
+            .await?
+            .iter()
+            .map(|r| Org {
+                id: r.get(0),
+                slug: r.get(1),
+                name: r.get(2),
+                created: r.get(3),
+            })
+            .collect())
+        })
+    }
+
+    fn org_by_slug(&self, slug: &str) -> Result<Option<OrgScope>> {
+        self.run(Mode::Global, async |c| {
+            Ok(
+                c.query_opt("SELECT id FROM organisations WHERE slug=$1", &[&slug])
+                    .await?
+                    .map(|r| OrgScope::checked(r.get(0))),
+            )
+        })
+    }
+
+    fn org_dek(&self, s: &OrgScope) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        self.run(Mode::Org(s), async |c| {
+            Ok(c.query_opt(
+                "SELECT dek_nonce, dek_ct FROM organisations WHERE id=$1 AND dek_ct IS NOT NULL",
+                &[&s.id()],
+            )
+            .await?
+            .map(|r| (r.get(0), r.get(1))))
+        })
+    }
+
+    fn set_org_dek(&self, s: &OrgScope, nonce: &[u8], ct: &[u8]) -> Result<bool> {
+        Ok(self.exec(
+            Mode::Org(s),
+            "UPDATE organisations SET dek_nonce=$1, dek_ct=$2 WHERE id=$3 AND dek_ct IS NULL",
+            &[&nonce, &ct, &s.id()],
+        )? > 0)
     }
 
     fn rename_org(&self, s: &OrgScope, name: &str) -> Result<()> {
@@ -1008,27 +1123,58 @@ impl Store for Postgres {
         provider: &str,
         nonce: &[u8],
         ct: &[u8],
+        wrap: i32,
         hint: &str,
     ) -> Result<()> {
         self.exec(
             Mode::Org(s),
-            "INSERT INTO keys(org_id, owner, provider, nonce, ct, hint, updated) VALUES($1,$2,$3,$4,$5,$6,$7) \
+            "INSERT INTO keys(org_id, owner, provider, nonce, ct, wrap, hint, updated) VALUES($1,$2,$3,$4,$5,$6,$7,$8) \
              ON CONFLICT(org_id, owner, provider) DO UPDATE SET nonce=excluded.nonce, ct=excluded.ct, \
-             hint=excluded.hint, updated=excluded.updated",
-            &[&s.id(), &owner, &provider, &nonce, &ct, &hint, &now()],
+             wrap=excluded.wrap, hint=excluded.hint, updated=excluded.updated",
+            &[&s.id(), &owner, &provider, &nonce, &ct, &wrap, &hint, &now()],
         )?;
         Ok(())
     }
 
-    fn key(&self, s: &OrgScope, owner: i64, provider: &str) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    fn key(&self, s: &OrgScope, owner: i64, provider: &str) -> Result<Option<SealedKey>> {
         self.run(Mode::Org(s), async |c| {
             Ok(c.query_opt(
-                "SELECT nonce, ct FROM keys WHERE org_id=$1 AND owner=$2 AND provider=$3",
+                "SELECT nonce, ct, wrap FROM keys WHERE org_id=$1 AND owner=$2 AND provider=$3",
                 &[&s.id(), &owner, &provider],
             )
             .await?
-            .map(|r| (r.get(0), r.get(1))))
+            .map(|r| sealed_from(&r, 0)))
         })
+    }
+
+    fn unwrapped_keys(&self, s: &OrgScope) -> Result<Vec<(i64, String, SealedKey)>> {
+        self.run(Mode::Org(s), async |c| {
+            Ok(c.query(
+                "SELECT owner, provider, nonce, ct, wrap FROM keys WHERE org_id=$1 AND wrap=0",
+                &[&s.id()],
+            )
+            .await?
+            .iter()
+            .map(|r| (r.get(0), r.get(1), sealed_from(r, 2)))
+            .collect())
+        })
+    }
+
+    fn rewrap_key(
+        &self,
+        s: &OrgScope,
+        owner: i64,
+        provider: &str,
+        old_nonce: &[u8],
+        nonce: &[u8],
+        ct: &[u8],
+        wrap: i32,
+    ) -> Result<bool> {
+        Ok(self.exec(
+            Mode::Org(s),
+            "UPDATE keys SET nonce=$1, ct=$2, wrap=$3 WHERE org_id=$4 AND owner=$5 AND provider=$6 AND nonce=$7",
+            &[&nonce, &ct, &wrap, &s.id(), &owner, &provider, &old_nonce],
+        )? > 0)
     }
 
     fn drop_key(&self, s: &OrgScope, owner: i64, provider: &str) -> Result<bool> {
@@ -1141,7 +1287,8 @@ impl Store for Postgres {
     fn upsert_conversation(&self, s: &OrgScope, user: i64, id: &str, project: &str) {
         let _ = self.exec(
             Mode::Org(s),
-            "INSERT INTO conversations(org_id, id, user_id, project, created, updated) VALUES($1,$2,$3,$4,$5,$5) \
+            "INSERT INTO conversations(org_id, id, user_id, project, project_id, created, updated) \
+             VALUES($1,$2,$3,$4,(SELECT id FROM projects WHERE org_id=$1 AND owner_id=$3 AND name=$4),$5,$5) \
              ON CONFLICT(org_id, user_id, id) DO UPDATE SET updated=excluded.updated",
             &[&s.id(), &id, &user, &project, &now()],
         );
@@ -1208,6 +1355,289 @@ impl Store for Postgres {
         .flatten()
     }
 
+    // ── teams ──
+
+    fn create_team(&self, s: &OrgScope, name: &str) -> Result<String> {
+        let name = team_name(name)?;
+        let id = new_id();
+        self.run(Mode::Org(s), async |c| {
+            c.execute(
+                "INSERT INTO teams(id, org_id, name, created) VALUES($1, $2, $3, $4)",
+                &[&id, &s.id(), &name, &now()],
+            )
+            .await
+            .map_err(|e| {
+                if unique_violation(&e) {
+                    anyhow!("there is already a team called '{name}'")
+                } else {
+                    e.into()
+                }
+            })?;
+            Ok(())
+        })?;
+        Ok(id)
+    }
+
+    fn teams(&self, s: &OrgScope) -> Result<Vec<Team>> {
+        self.run(Mode::Org(s), async |c| {
+            let mut v: Vec<Team> = c
+                .query(
+                    "SELECT id, name, created FROM teams WHERE org_id=$1 ORDER BY lower(name)",
+                    &[&s.id()],
+                )
+                .await?
+                .iter()
+                .map(|r| Team {
+                    id: r.get(0),
+                    name: r.get(1),
+                    members: vec![],
+                    created: r.get(2),
+                })
+                .collect();
+            for r in c
+                .query(
+                    "SELECT team_id, user_id FROM team_members WHERE org_id=$1 ORDER BY user_id",
+                    &[&s.id()],
+                )
+                .await?
+            {
+                let t: String = r.get(0);
+                if let Some(team) = v.iter_mut().find(|x| x.id == t) {
+                    team.members.push(r.get(1));
+                }
+            }
+            Ok(v)
+        })
+    }
+
+    fn rename_team(&self, s: &OrgScope, id: &str, name: &str) -> Result<bool> {
+        let name = team_name(name)?;
+        self.run(Mode::Org(s), async |c| {
+            Ok(c.execute(
+                "UPDATE teams SET name=$1 WHERE org_id=$2 AND id=$3",
+                &[&name, &s.id(), &id],
+            )
+            .await
+            .map_err(|e| {
+                if unique_violation(&e) {
+                    anyhow!("there is already a team called '{name}'")
+                } else {
+                    anyhow::Error::from(e)
+                }
+            })? > 0)
+        })
+    }
+
+    fn delete_team(&self, s: &OrgScope, id: &str) -> Result<bool> {
+        self.run(Mode::Org(s), async |c| {
+            c.execute(
+                "UPDATE projects SET visibility='private', team_id=NULL WHERE org_id=$1 AND team_id=$2",
+                &[&s.id(), &id],
+            )
+            .await?;
+            c.execute(
+                "DELETE FROM team_members WHERE org_id=$1 AND team_id=$2",
+                &[&s.id(), &id],
+            )
+            .await?;
+            Ok(c.execute(
+                "DELETE FROM teams WHERE org_id=$1 AND id=$2",
+                &[&s.id(), &id],
+            )
+            .await?
+                > 0)
+        })
+    }
+
+    fn set_team_members(&self, s: &OrgScope, id: &str, members: &[i64]) -> Result<bool> {
+        self.run(Mode::Org(s), async |c| {
+            if c.query_opt(
+                "SELECT 1 FROM teams WHERE org_id=$1 AND id=$2 FOR UPDATE",
+                &[&s.id(), &id],
+            )
+            .await?
+            .is_none()
+            {
+                return Ok(false);
+            }
+            c.execute(
+                "DELETE FROM team_members WHERE org_id=$1 AND team_id=$2",
+                &[&s.id(), &id],
+            )
+            .await?;
+            for u in members {
+                if c.query_opt(
+                    "SELECT 1 FROM memberships WHERE org_id=$1 AND user_id=$2",
+                    &[&s.id(), u],
+                )
+                .await?
+                .is_none()
+                {
+                    bail!("no such member: {u}");
+                }
+                c.execute(
+                    "INSERT INTO team_members(org_id, team_id, user_id) VALUES($1, $2, $3) ON CONFLICT DO NOTHING",
+                    &[&s.id(), &id, u],
+                )
+                .await?;
+            }
+            Ok(true)
+        })
+    }
+
+    fn teams_of(&self, s: &OrgScope, user: i64) -> Result<Vec<String>> {
+        self.run(Mode::Org(s), async |c| {
+            Ok(c.query(
+                "SELECT team_id FROM team_members WHERE org_id=$1 AND user_id=$2",
+                &[&s.id(), &user],
+            )
+            .await?
+            .iter()
+            .map(|r| r.get(0))
+            .collect())
+        })
+    }
+
+    // ── projects ──
+
+    fn ensure_project(&self, s: &OrgScope, owner: i64, name: &str) -> Result<Project> {
+        if name.is_empty() || name.len() > 64 {
+            bail!("bad project name");
+        }
+        self.run(Mode::Org(s), async |c| {
+            c.execute(
+                "INSERT INTO projects(id, org_id, owner_id, name, created) \
+                 SELECT $1, $2, $3, $4, $5 WHERE EXISTS \
+                   (SELECT 1 FROM memberships WHERE org_id=$2 AND user_id=$3) \
+                 ON CONFLICT DO NOTHING",
+                &[&new_id(), &s.id(), &owner, &name, &now()],
+            )
+            .await?;
+            c.execute(
+                "UPDATE conversations SET project_id = (SELECT id FROM projects WHERE org_id=$1 AND owner_id=$2 AND name=$3) \
+                 WHERE org_id=$1 AND user_id=$2 AND project=$3 AND project_id IS NULL",
+                &[&s.id(), &owner, &name],
+            )
+            .await?;
+            c.query_opt(
+                &format!("{PROJECT} WHERE p.org_id=$1 AND p.owner_id=$2 AND p.name=$3"),
+                &[&s.id(), &owner, &name],
+            )
+            .await?
+            .as_ref()
+            .map(project_from)
+            .ok_or_else(|| anyhow!("no such member"))
+        })
+    }
+
+    fn project(&self, s: &OrgScope, id: &str) -> Result<Option<Project>> {
+        self.run(Mode::Org(s), async |c| {
+            Ok(c.query_opt(
+                &format!("{PROJECT} WHERE p.org_id=$1 AND p.id=$2"),
+                &[&s.id(), &id],
+            )
+            .await?
+            .as_ref()
+            .map(project_from))
+        })
+    }
+
+    fn projects(&self, s: &OrgScope) -> Result<Vec<Project>> {
+        self.run(Mode::Org(s), async |c| {
+            Ok(c.query(
+                &format!("{PROJECT} WHERE p.org_id=$1 ORDER BY lower(p.name), lower(u.username)"),
+                &[&s.id()],
+            )
+            .await?
+            .iter()
+            .map(project_from)
+            .collect())
+        })
+    }
+
+    fn update_project(&self, s: &OrgScope, id: &str, p: &ProjectPatch) -> Result<bool> {
+        self.run(Mode::Org(s), async |c| {
+            if c.query_opt(
+                "SELECT 1 FROM projects WHERE org_id=$1 AND id=$2 FOR UPDATE",
+                &[&s.id(), &id],
+            )
+            .await?
+            .is_none()
+            {
+                return Ok(false);
+            }
+            if let Some(Some(t)) = &p.team_id {
+                if c.query_opt(
+                    "SELECT 1 FROM teams WHERE org_id=$1 AND id=$2",
+                    &[&s.id(), t],
+                )
+                .await?
+                .is_none()
+                {
+                    bail!("no such team");
+                }
+            }
+            let upd = |col: &'static str| {
+                format!("UPDATE projects SET {col}=$1 WHERE org_id=$2 AND id=$3")
+            };
+            if let Some(t) = &p.team_id {
+                c.execute(&upd("team_id"), &[t, &s.id(), &id]).await?;
+            }
+            if let Some(v) = &p.visibility {
+                c.execute(&upd("visibility"), &[v, &s.id(), &id]).await?;
+            }
+            if let Some(r) = &p.repo_url {
+                c.execute(&upd("repo_url"), &[r, &s.id(), &id]).await?;
+            }
+            if let Some(b) = &p.default_branch {
+                c.execute(&upd("default_branch"), &[b, &s.id(), &id])
+                    .await?;
+            }
+            let r = c
+                .query_one(
+                    "SELECT visibility, team_id FROM projects WHERE org_id=$1 AND id=$2",
+                    &[&s.id(), &id],
+                )
+                .await?;
+            let (vis, team): (String, Option<String>) = (r.get(0), r.get(1));
+            if vis == "team" && team.is_none() {
+                bail!("choose the team to share the project with");
+            }
+            Ok(true)
+        })
+    }
+
+    fn delete_project(&self, s: &OrgScope, id: &str) -> Result<bool> {
+        self.run(Mode::Org(s), async |c| {
+            c.execute(
+                "UPDATE conversations SET project_id=NULL WHERE org_id=$1 AND project_id=$2",
+                &[&s.id(), &id],
+            )
+            .await?;
+            Ok(c.execute(
+                "DELETE FROM projects WHERE org_id=$1 AND id=$2",
+                &[&s.id(), &id],
+            )
+            .await?
+                > 0)
+        })
+    }
+
+    fn project_conversations(&self, s: &OrgScope, project: &str) -> Result<Vec<Value>> {
+        self.rows(
+            Mode::Org(s),
+            "SELECT c.id, c.title, u.username, c.created, c.updated FROM conversations c \
+             JOIN users u ON u.id = c.user_id \
+             WHERE c.org_id=$1 AND c.project_id=$2 ORDER BY c.updated DESC LIMIT 200",
+            &[&s.id(), &project],
+            |r| {
+                json!({"id": r.get::<_, String>(0), "title": r.get::<_, String>(1),
+                       "user": r.get::<_, String>(2), "created": r.get::<_, i64>(3),
+                       "updated": r.get::<_, i64>(4)})
+            },
+        )
+    }
+
     // ── audit log ──
 
     fn log(&self, s: &OrgScope, actor: &str, action: &str, target: &str, detail: &str) {
@@ -1247,8 +1677,8 @@ impl Postgres {
             let (c, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls).await?;
             tokio::spawn(conn);
             c.batch_execute(
-                "DROP TABLE IF EXISTS vmax_schema, admin_log, cli_tokens, conversations, ledger, keys, \
-                 invites, web_sessions, memberships, users, organisations CASCADE",
+                "DROP TABLE IF EXISTS vmax_schema, projects, team_members, teams, admin_log, cli_tokens, \
+                 conversations, ledger, keys, invites, web_sessions, memberships, users, organisations CASCADE",
             )
             .await?;
             Ok(())
