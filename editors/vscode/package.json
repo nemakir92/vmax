@@ -4,7 +4,7 @@
   "description": "Agentic coding in your editor: streaming chat, side-by-side diff review, plan mode, @-mentions, agent teams \u2014 with any model and an OS sandbox.",
   "version": "0.19.0",
   "publisher": "nemakir92",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/nemakir92/vmax"

@@ -405,3 +405,7 @@ python/                  vmax_sdk/, tests/, examples/echo_mcp_server.py
 ```
 
 Roadmap and capability status: [docs/ROADMAP.md](docs/ROADMAP.md).
+
+## Licence
+
+Apache License 2.0: see [LICENSE](LICENSE) and [NOTICE](NOTICE). Releases up to 0.19.0 were published under MIT.

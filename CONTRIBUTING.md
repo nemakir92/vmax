@@ -50,4 +50,4 @@ cd editors/vscode && npm ci && npm run compile && npm test && npm run package
 
 ## Licence
 
-By contributing you agree that your contribution is licensed under the MIT licence of this project.
+By contributing you agree that your contribution is licensed under the Apache License 2.0, the licence of this project (see [LICENSE](LICENSE)). Under section 5 of that licence, contributions include a patent licence.

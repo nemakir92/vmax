@@ -30,7 +30,7 @@ class Vmax < Formula
   desc "Secure, model-agnostic agentic coding harness"
   homepage "https://github.com/{repo}"
   version "{version}"
-  license "MIT"
+  license "Apache-2.0"
 
   on_macos do
 {block("macos", "arm")}{block("macos", "intel")}  end

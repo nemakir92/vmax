@@ -7,7 +7,7 @@ name = "vmax-sdk"
 version = "0.3.0"
 description = "Python Agent SDK for V-max"
 requires-python = ">=3.9"
-license = {text = "MIT"}
+license = {text = "Apache-2.0"}
 
 [tool.setuptools]
 packages = ["vmax_sdk"]

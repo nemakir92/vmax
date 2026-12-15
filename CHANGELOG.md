@@ -3,6 +3,12 @@
 All notable changes. Versions follow [semantic versioning](https://semver.org); before 1.0, minor
 versions may change behaviour.
 
+## Unreleased
+**Licence: Apache-2.0**
+- V-max is now licensed under the Apache License 2.0 (was MIT), which adds an explicit patent
+  licence from contributors. Releases up to and including 0.19.0 remain available under MIT. A
+  `NOTICE` file names the copyright holders.
+
 ## 0.19.0
 **Pull request review bot**
 - `vmax review` reviews this branch against its base (origin's default branch, or `--base`) in
