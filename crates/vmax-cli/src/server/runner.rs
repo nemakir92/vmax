@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
-use super::db::{now, Db};
+use super::db::{now, Db, OrgScope};
 use super::{crypto, SandboxCfg};
 
 pub type ConnTx = mpsc::UnboundedSender<Value>;
@@ -112,6 +112,8 @@ fn project_of(cwd: &str) -> String {
 }
 
 pub struct Runner {
+    /// The organisation this sandbox works for. A sandbox never serves two organisations.
+    pub org: OrgScope,
     pub user: i64,
     pub username: String,
     pub started: i64,
@@ -276,7 +278,7 @@ impl Runner {
                         bail!("bad session id");
                     }
                     // Resume in the folder the conversation started in.
-                    if let Some(pr) = db.conversation_project(self.user, r) {
+                    if let Some(pr) = db.conversation_project(&self.org, self.user, r) {
                         if valid_project(&pr) {
                             p["project"] = json!(pr);
                         }
@@ -301,11 +303,11 @@ impl Runner {
                 let project = self.sessions.lock().unwrap().get(sid).cloned();
                 if let Some(project) = project {
                     if !sid.starts_with("ephemeral-") {
-                        db.upsert_conversation(self.user, sid, &project);
+                        db.upsert_conversation(&self.org, self.user, sid, &project);
                     }
                 }
                 if !text.trim().is_empty() && !text.starts_with('/') {
-                    db.title_conversation(self.user, sid, text);
+                    db.title_conversation(&self.org, self.user, sid, text);
                 }
                 Ok(())
             }
@@ -397,7 +399,8 @@ impl Runner {
 
 pub struct Runners {
     map: Mutex<HashMap<i64, Arc<Runner>>>,
-    tokens: Mutex<HashMap<String, i64>>,
+    /// gateway token hash → (organisation, user)
+    tokens: Mutex<HashMap<String, (OrgScope, i64)>>,
     starting: tokio::sync::Mutex<()>,
     cgroup: Option<PathBuf>,
 }
@@ -431,8 +434,9 @@ impl Runners {
         }
     }
 
-    pub fn user_for_token(&self, hash: &str) -> Option<i64> {
-        self.tokens.lock().unwrap().get(hash).copied()
+    /// The organisation and person a sandbox's gateway token belongs to.
+    pub fn user_for_token(&self, hash: &str) -> Option<(OrgScope, i64)> {
+        self.tokens.lock().unwrap().get(hash).cloned()
     }
 
     pub fn get(&self, user: i64) -> Option<Arc<Runner>> {
@@ -477,16 +481,23 @@ impl Runners {
     /// The user's runner, started if needed.
     pub async fn ensure(
         self: &Arc<Self>,
+        org: &OrgScope,
         user: i64,
         username: &str,
         l: Launch<'_>,
     ) -> Result<Arc<Runner>> {
+        let same_org = |r: Arc<Runner>| -> Result<Arc<Runner>> {
+            if &r.org != org {
+                bail!("this account already has a session running for another organisation");
+            }
+            Ok(r)
+        };
         if let Some(r) = self.get(user) {
-            return Ok(r);
+            return same_org(r);
         }
         let _g = self.starting.lock().await;
         if let Some(r) = self.get(user) {
-            return Ok(r);
+            return same_org(r);
         }
         if self.all().len() >= l.max_runners {
             bail!(
@@ -604,6 +615,7 @@ impl Runners {
         let (in_tx, mut in_rx) = mpsc::unbounded_channel::<String>();
         let (kill_tx, kill_rx) = oneshot::channel::<()>();
         let r = Arc::new(Runner {
+            org: org.clone(),
             user,
             username: username.to_string(),
             started: now(),
@@ -660,7 +672,10 @@ impl Runners {
                 let _ = std::fs::remove_dir(c);
             }
         });
-        self.tokens.lock().unwrap().insert(token_hash, user);
+        self.tokens
+            .lock()
+            .unwrap()
+            .insert(token_hash, (org.clone(), user));
         self.map.lock().unwrap().insert(user, r.clone());
         Ok(r)
     }
@@ -933,6 +948,7 @@ fn user_cgroup(base: &Path, user: i64, sb: &SandboxCfg) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::db::Store;
 
     #[test]
     fn links_from_sandboxes_are_not_followed() {
@@ -980,13 +996,16 @@ mod tests {
         assert_eq!(project_of("/work"), "");
     }
 
-    fn runner() -> (
+    fn runner(
+        org: OrgScope,
+    ) -> (
         Arc<Runner>,
         mpsc::UnboundedReceiver<String>,
         mpsc::UnboundedReceiver<Value>,
     ) {
         let (tx, rx) = mpsc::unbounded_channel();
         let r = Arc::new(Runner {
+            org,
             user: 1,
             username: "ana".into(),
             started: 0,
@@ -1011,12 +1030,13 @@ mod tests {
     #[test]
     fn relay_checks_rewrites_and_routes() {
         let d = tempfile::tempdir().unwrap();
-        let db = Db::open(&d.path().join("t.db")).unwrap();
+        let db = super::super::db::sqlite::Sqlite::open(&d.path().join("t.db")).unwrap();
+        let org = db.home_org().unwrap();
         let pol = Policy {
             allowed_modes: vec!["default".into(), "plan".into()],
             allowed_models: vec![],
         };
-        let (r, mut to_proc, mut to_tab) = runner();
+        let (r, mut to_proc, mut to_tab) = runner(org.clone());
         let hello = to_tab.try_recv().unwrap();
         assert_eq!(hello["method"], "server/hello");
 
@@ -1032,10 +1052,10 @@ mod tests {
         let back = to_tab.try_recv().unwrap();
         assert_eq!(back["id"], 7);
         assert_eq!(back["result"]["project"], "app");
-        assert_eq!(db.conversations(1).unwrap().len(), 0);
+        assert_eq!(db.conversations(&org, 1).unwrap().len(), 0);
         r.handle_client(1, r#"{"jsonrpc":"2.0","id":12,"method":"session/send","params":{"sessionId":"abc","text":"hello there"}}"#, &db, &pol);
         let _ = to_proc.try_recv().unwrap();
-        let c = db.conversations(1).unwrap();
+        let c = db.conversations(&org, 1).unwrap();
         assert_eq!(
             (c.len(), c[0]["project"].as_str(), c[0]["title"].as_str()),
             (1, Some("app"), Some("hello there"))

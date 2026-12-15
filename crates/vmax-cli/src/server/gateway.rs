@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Instant;
 
+use super::db::Call;
 use super::{crypto, AppState};
 use vmax_core::config::ProviderKind;
 use vmax_core::types::Usage;
@@ -145,8 +146,8 @@ pub fn token_user(
         return Err((StatusCode::UNAUTHORIZED, "unknown or expired gateway token"));
     }
     let th = crypto::token_hash(&presented);
-    if let Some(user_id) = st.runners.user_for_token(&th) {
-        match st.db.user(user_id) {
+    if let Some((org, user_id)) = st.runners.user_for_token(&th) {
+        match st.db.user(&org, user_id) {
             Ok(Some(u)) if u.active => Ok(u),
             _ => Err((StatusCode::FORBIDDEN, "this account is disabled")),
         }
@@ -193,7 +194,7 @@ pub async fn handle(
     }
     let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let model = req["model"].as_str().unwrap_or("").to_string();
-    let rs = st.runtime_settings();
+    let rs = st.runtime_settings(&user.org);
     if !model_allowed(&rs.allowed_models, &provider, &model) {
         return error(
             StatusCode::FORBIDDEN,
@@ -204,7 +205,7 @@ pub async fn handle(
     // Which key, and is there budget left?
     let key_mode = user.key_mode.clone();
     let owner = if key_mode == "own" { user.id } else { 0 };
-    let mut key = match st.db.key(owner, &provider) {
+    let mut key = match st.db.key(&user.org, owner, &provider) {
         Ok(Some((n, c))) => match st.vault.open_secret(owner, &provider, &n, &c) {
             Ok(k) => Some(k),
             Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
@@ -227,7 +228,9 @@ pub async fn handle(
     }
     if owner == 0 {
         if let Some(limit) = user.budget_usd.or(rs.default_budget_usd) {
-            let spent = st.db.org_spend(user.id, super::db::month_start());
+            let spent = st
+                .db
+                .org_spend(&user.org, user.id, super::db::month_start());
             if spent >= limit {
                 return error(
                     StatusCode::FORBIDDEN,
@@ -273,14 +276,17 @@ pub async fn handle(
         Ok(r) => r,
         Err(e) => {
             st.db.add_call(
-                user.id,
-                &provider,
-                &model,
-                &key_mode,
-                502,
-                started.elapsed().as_millis() as u64,
-                &Usage::default(),
-                0.0,
+                &user.org,
+                &Call {
+                    user: user.id,
+                    provider: &provider,
+                    model: &model,
+                    key_mode: &key_mode,
+                    status: 502,
+                    ms: started.elapsed().as_millis() as u64,
+                    usage: &Usage::default(),
+                    cost: 0.0,
+                },
             );
             return error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -321,14 +327,17 @@ pub async fn handle(
             .map(|p| vmax_core::pricing::cost(&sn.usage, &p))
             .unwrap_or(0.0);
         st2.db.add_call(
-            user.id,
-            &provider,
-            &model,
-            &key_mode,
-            status.as_u16(),
-            started.elapsed().as_millis() as u64,
-            &sn.usage,
-            cost,
+            &user.org,
+            &Call {
+                user: user.id,
+                provider: &provider,
+                model: &model,
+                key_mode: &key_mode,
+                status: status.as_u16(),
+                ms: started.elapsed().as_millis() as u64,
+                usage: &sn.usage,
+                cost,
+            },
         );
     });
     let stream = futures::stream::unfold(rx, |mut rx| async move {

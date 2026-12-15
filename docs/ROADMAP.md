@@ -80,6 +80,18 @@ Status: **Shipped**; **Partly**: partly shipped, or available through an extensi
 * Single sign-on (OIDC; Cognito + Google Workspace), `vmax login --server`, Git through the server, internet allowlist, idle stop, `deploy/aws` (Terraform). See docs/aws.md.
 * Next: Postgres and several runner machines (the "grow" step), a network namespace per sandbox, SAML.
 
+## Project K: a platform on V-max Server
+One codebase for a public SaaS and self-hosted installs, with organisations, an Agent API, a team
+dashboard, a workspace in the browser and a task board for background agents. Phase 1 lays the
+foundations in four releases:
+
+| Release | Contents | Status |
+|---|---|---|
+| K1 (v0.20) | Storage layer with organisations and memberships; SQLite and Postgres (row-level security); in-place upgrade | Shipped |
+| K2 | Projects as records, teams and roles (viewer), per-organisation data keys, cross-tenant test suite | Next |
+| K3 | API v1 with organisation API keys and an OpenAPI description; the web app moves onto it | Planned |
+| K4 | Runner interface with a Docker runner, `docker compose` install, `saas` profile (invited organisations) | Planned |
+
 ## Phase 2: richer local agent
 * ~~Streaming responses~~ (shipped in v0.5). ~~Extended thinking / reasoning-effort controls~~ (shipped in v0.8).
 * ~~Mid-run steering~~ — shipped with agent teams: the prompt stays live and messages are delivered at the agent's next step.

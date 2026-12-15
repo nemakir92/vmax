@@ -19,5 +19,5 @@ signin = "cognito"
 # disk_per_person_gb = 20
 # idle_stop_minutes  = 30             # 0 = never stop by itself
 # monthly_budget_usd = 200            # AWS bill alert (model API costs are separate)
-# vmax_version       = "0.19.0"
+# vmax_version       = "0.20.0"
 # extra_packages     = ["golang-go", "openjdk-21-jdk-headless"]

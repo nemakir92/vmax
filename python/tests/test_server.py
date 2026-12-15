@@ -352,6 +352,31 @@ class Server(unittest.TestCase):
         st, _ = self.admin.req("PUT", "/api/admin/settings", {"policy": {"disable": "everything"}})
         self.assertEqual(st, 400)
 
+    def test_organisation(self):
+        # Everything lives in one organisation; the first admin owns it.
+        _, o = self.admin.req("GET", "/api/admin/overview")
+        self.assertEqual((o["org"]["name"], o["org"]["slug"]), ("My organisation", "default"))
+        self.assertIn(o["server"]["database"], ("sqlite", "postgres"))
+        self.assertEqual(next(u for u in o["users"] if u["username"] == "boss")["role"], "owner")
+        boss = self.user_id("boss")
+        st, r = self.admin.req("PATCH", f"/api/admin/users/{boss}", {"role": "admin"})
+        self.assertEqual(st, 400, r)
+        self.assertIn("owner", r["error"])
+        # Admins rename it; members see the name but can't change it.
+        st, _ = self.admin.req("PUT", "/api/admin/settings", {"org_name": "  Acme Robotics "})
+        self.assertEqual(st, 200)
+        h = self.member("orgmember")
+        _, me = h.req("GET", "/api/me")
+        self.assertEqual(me["org"]["name"], "Acme Robotics")
+        self.assertEqual(h.req("PUT", "/api/admin/settings", {"org_name": "Mine"})[0], 403)
+        self.assertEqual(self.admin.req("PUT", "/api/admin/settings", {"org_name": "  "})[0], 400)
+        _, lg = self.admin.req("GET", "/api/admin/log")
+        self.assertIn("organisation-renamed", [e["action"] for e in lg["log"]])
+        # The operator sees it too.
+        out = self.vmax("status").stdout
+        self.assertIn("organisation: Acme Robotics (default)", out)
+        self.assertIn("database:", out)
+
     def test_vmax_ops_for_admins(self):
         h = self.member("opsuser")
         w = self.ws(h)

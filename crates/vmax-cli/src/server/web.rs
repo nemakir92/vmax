@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use super::db::{month_start, now, User};
+use super::db::{month_start, now, MemberPatch, User};
 use super::runner::{is_link, real_dir, user_dirs, valid_project, Policy};
 use super::{crypto, gateway, make_link, AppState};
 
@@ -381,7 +381,7 @@ fn start_session(st: &AppState, u: &User, ip: &str) -> Result<String, ApiError> 
     let t = crypto::token();
     let ttl = st.cfg.session_hours.max(1) * 3600;
     st.db
-        .add_web_session(&crypto::token_hash(&t), u.id, ttl, ip)?;
+        .add_web_session(&u.org, &crypto::token_hash(&t), u.id, ttl, ip)?;
     st.db.touch_login(u.id);
     Ok(session_cookie(st, &t, ttl))
 }
@@ -470,12 +470,12 @@ async fn ops_summary(
     headers: HeaderMap,
     axum::extract::RawQuery(q): axum::extract::RawQuery,
 ) -> Result<Json<Value>, ApiError> {
-    need_admin(&st, &headers)?;
+    let a = need_admin(&st, &headers)?;
     let q = crate::ops::Query::from_params(&q.unwrap_or_default());
     // Each person's own usage log (written inside their sandbox): numbers and names only.
     let dirs: Vec<std::path::PathBuf> = st
         .db
-        .users()?
+        .users(&a.org)?
         .iter()
         .map(|u| user_dirs(&st.data, u.id).home.join(".vmax"))
         .filter(|v| !is_link(v) && !is_link(&v.join("usage")))
@@ -510,24 +510,32 @@ async fn login(
             format!("too many attempts; try again in {wait} s"),
         ));
     }
-    let found = st.db.user_by_name(&username)?;
-    let (u, hash) = match found {
-        Some((u, Some(h))) => (Some(u), h),
+    let found = st.db.account_by_name(&username)?;
+    let (account, hash) = match found {
+        Some(a) if a.pw_hash.is_some() => {
+            let h = a.pw_hash.clone().unwrap_or_default();
+            (Some(a), h)
+        }
         _ => (None, crypto::dummy_hash().to_string()),
     };
     let pw = password.to_string();
     let ok = tokio::task::spawn_blocking(move || crypto::verify_password(&pw, &hash))
         .await
         .unwrap_or(false);
-    let u = match (u, ok) {
-        (Some(u), true) if u.active && !password_allowed(&st, &u) => {
+    // The organisation to sign in to: the account's oldest active membership.
+    let member = match (&account, ok) {
+        (Some(a), true) => Some(st.db.sign_in_member(a.id)?),
+        _ => None,
+    };
+    let u = match member {
+        Some(Some(u)) if !password_allowed(&st, &u) => {
             return Err(forbidden(
                 "sign in with your company account (the button above)",
             ));
         }
-        (Some(u), true) if u.active => u,
-        (Some(_), true) => return Err(forbidden("this account is disabled")),
-        _ => {
+        Some(Some(u)) => u,
+        Some(None) => return Err(forbidden("this account is disabled")),
+        None => {
             failed(&st, &keys);
             return Err(ApiError(
                 StatusCode::UNAUTHORIZED,
@@ -558,7 +566,7 @@ async fn logout(State(st): St, headers: HeaderMap) -> Response {
 async fn invite_info(State(st): St, Query(q): Query<HashMap<String, String>>) -> ApiResult {
     let t = q.get("token").cloned().unwrap_or_default();
     match st.db.invite(&crypto::token_hash(&t))? {
-        Some((kind, username, _, _)) => Ok(Json(json!({"kind": kind, "username": username}))),
+        Some(i) => Ok(Json(json!({"kind": i.kind, "username": i.username}))),
         None => Err(ApiError(
             StatusCode::NOT_FOUND,
             "this link has expired or was already used".into(),
@@ -582,7 +590,7 @@ async fn invite_accept(
             format!("too many attempts; try again in {wait} s"),
         ));
     }
-    let Some((kind, username, role, user_id)) = st.db.invite(&th)? else {
+    let Some(inv) = st.db.invite(&th)? else {
         failed(&st, &keys);
         return Err(ApiError(
             StatusCode::NOT_FOUND,
@@ -593,8 +601,9 @@ async fn invite_accept(
     let hash = tokio::task::spawn_blocking(move || crypto::hash_password(&pw))
         .await
         .map_err(|e| bad(e.to_string()))??;
+    let (kind, username, org) = (inv.kind.clone(), inv.username.clone(), inv.org.clone());
     let uid = if kind == "reset" {
-        let id = user_id.ok_or_else(|| bad("bad link"))?;
+        let id = inv.user_id.ok_or_else(|| bad("bad link"))?;
         st.db.set_password(id, &hash)?;
         id
     } else {
@@ -605,11 +614,13 @@ async fn invite_accept(
             .chars()
             .take(80)
             .collect::<String>();
-        let km = st.runtime_settings().default_key_mode;
-        st.db.create_user(&username, &name, &role, &hash, &km)?
+        let km = st.runtime_settings(&org).default_key_mode;
+        st.db
+            .create_user(&org, &username, &name, &inv.role, &hash, &km)?
     };
     st.db.drop_invite(&th);
     st.db.log(
+        &org,
         &username,
         if kind == "reset" {
             "password-set"
@@ -619,7 +630,10 @@ async fn invite_accept(
         &username,
         "",
     );
-    let u = st.db.user(uid)?.ok_or_else(|| bad("account missing"))?;
+    let u = st
+        .db
+        .user(&org, uid)?
+        .ok_or_else(|| bad("account missing"))?;
     if !u.active {
         return Err(forbidden("this account is disabled"));
     }
@@ -737,16 +751,25 @@ async fn sso_callback(
     {
         Ok(x) => x,
         Err(e) => {
-            st.db.log("sso", "sign-in-refused", "", &format!("{e:#}"));
+            if let Ok(o) = st.db.home_org() {
+                st.db
+                    .log(&o, "sso", "sign-in-refused", "", &format!("{e:#}"));
+            }
             return sso_page("Sign-in failed", &format!("{e:#}"));
         }
     };
+    // Single sign-on is set up per server, for the server's own organisation.
+    let org = match st.db.home_org() {
+        Ok(o) => o,
+        Err(e) => return sso_page("Sign-in failed", &format!("{e:#}")),
+    };
     // Find or create the account, bound to this identity.
-    let user = match st.db.user_by_name(&id.email) {
-        Ok(Some((u, _))) => {
+    let user = match st.db.member_by_name(&org, &id.email) {
+        Ok(Some(u)) => {
             match st.db.sso_sub(u.id) {
                 Some(s) if s != id.subject => {
                     st.db.log(
+                        &org,
                         &id.email,
                         "sign-in-refused",
                         &id.email,
@@ -767,13 +790,18 @@ async fn sso_callback(
             } else {
                 "member"
             };
-            let km = st.runtime_settings().default_key_mode;
-            match st.db.create_user(&id.email, &id.name, role, "", &km) {
+            let km = st.runtime_settings(&org).default_key_mode;
+            match st.db.create_user(&org, &id.email, &id.name, role, "", &km) {
                 Ok(uid) => {
                     let _ = st.db.bind_sso(uid, &id.subject);
-                    st.db
-                        .log(&id.email, "account-created", &id.email, "single sign-on");
-                    match st.db.user(uid) {
+                    st.db.log(
+                        &org,
+                        &id.email,
+                        "account-created",
+                        &id.email,
+                        "single sign-on",
+                    );
+                    match st.db.user(&org, uid) {
                         Ok(Some(u)) => u,
                         _ => return sso_page("Sign-in failed", "account missing"),
                     }
@@ -799,10 +827,18 @@ async fn sso_callback(
         );
     }
     if cfg.is_admin(&id.email) && !user.is_admin() {
-        let _ = st.db.update_user(user.id, &json!({"role": "admin"}));
+        let p = MemberPatch {
+            role: Some("admin".into()),
+            ..Default::default()
+        };
+        let _ = st.db.update_user(&org, user.id, &p);
     }
     if user.name.is_empty() && !id.name.is_empty() {
-        let _ = st.db.update_user(user.id, &json!({"name": id.name}));
+        let p = MemberPatch {
+            name: Some(id.name.trim().to_string()),
+            ..Default::default()
+        };
+        let _ = st.db.update_user(&org, user.id, &p);
     }
     let ip = client_ip(&st, &headers, peer);
     let cookie = match start_session(&st, &user, &ip) {
@@ -810,7 +846,7 @@ async fn sso_callback(
         Err(e) => return e.into_response(),
     };
     st.db
-        .log(&user.username, "sso-sign-in", &user.username, &ip);
+        .log(&org, &user.username, "sso-sign-in", &user.username, &ip);
     // A page that moves on by itself: a same-site navigation, so the SameSite=Strict session
     // cookie is sent (it would not be on a redirect that started at the provider).
     let next = super::sso::safe_next(&next);
@@ -910,12 +946,15 @@ async fn cli_poll(State(st): St, Json(b): Json<Value>) -> ApiResult {
             m.remove(&code);
             Ok(Json(json!({"status": "denied"})))
         }
-        Some(Ok((token, uid))) => {
-            let (token, uid) = (token.clone(), *uid);
+        Some(Ok((token, _uid))) => {
+            let token = token.clone();
             m.remove(&code);
             drop(m);
-            let u = st.db.user(uid)?.ok_or_else(|| bad("account missing"))?;
-            let rs = st.runtime_settings();
+            let u = st
+                .db
+                .cli_token_user(&crypto::token_hash(&token))
+                .ok_or_else(|| bad("account missing"))?;
+            let rs = st.runtime_settings(&u.org);
             let providers: Vec<Value> = st
                 .cfg
                 .providers
@@ -995,12 +1034,12 @@ async fn cli_approve(State(st): St, headers: HeaderMap, Json(b): Json<Value>) ->
     }
     let token = format!("vcli-{}", crypto::token());
     st.db
-        .add_cli_token(&crypto::token_hash(&token), u.id, &p.name, CLI_TTL)?;
+        .add_cli_token(&u.org, &crypto::token_hash(&token), u.id, &p.name, CLI_TTL)?;
     let name = p.name.clone();
     p.outcome = Some(Ok((token, u.id)));
     drop(m);
     st.db
-        .log(&u.username, "terminal-allowed", &u.username, &name);
+        .log(&u.org, &u.username, "terminal-allowed", &u.username, &name);
     Ok(Json(json!({"ok": true})))
 }
 
@@ -1018,7 +1057,7 @@ async fn cli_logout(State(st): St, headers: HeaderMap) -> ApiResult {
 
 async fn my_git(State(st): St, headers: HeaderMap) -> ApiResult {
     let u = need_user(&st, &headers)?;
-    let have = st.db.key_hints(u.id)?;
+    let have = st.db.key_hints(&u.org, u.id)?;
     let hosts: Vec<Value> = st
         .cfg
         .git_hosts
@@ -1059,16 +1098,18 @@ async fn put_git(
         },
         crypto::hint(&token)
     );
-    st.db.put_key(u.id, &k, &n, &c, &hint)?;
-    st.db.log(&u.username, "git-connected", &h.host, &hint);
+    st.db.put_key(&u.org, u.id, &k, &n, &c, &hint)?;
+    st.db
+        .log(&u.org, &u.username, "git-connected", &h.host, &hint);
     Ok(Json(json!({"ok": true, "hint": hint})))
 }
 
 async fn drop_git(State(st): St, headers: HeaderMap, Path(host): Path<String>) -> ApiResult {
     let u = need_user(&st, &headers)?;
-    let ok = st.db.drop_key(u.id, &super::git::key_name(&host))?;
+    let ok = st.db.drop_key(&u.org, u.id, &super::git::key_name(&host))?;
     if ok {
-        st.db.log(&u.username, "git-disconnected", &host, "");
+        st.db
+            .log(&u.org, &u.username, "git-disconnected", &host, "");
     }
     Ok(Json(json!({"ok": ok})))
 }
@@ -1076,15 +1117,16 @@ async fn drop_git(State(st): St, headers: HeaderMap, Path(host): Path<String>) -
 async fn my_terminals(State(st): St, headers: HeaderMap) -> ApiResult {
     let u = need_user(&st, &headers)?;
     Ok(Json(
-        json!({"terminals": st.db.cli_tokens(u.id)?, "command": format!("vmax login --server {}", st.cfg.base_url())}),
+        json!({"terminals": st.db.cli_tokens(&u.org, u.id)?, "command": format!("vmax login --server {}", st.cfg.base_url())}),
     ))
 }
 
 async fn drop_terminal(State(st): St, headers: HeaderMap, Path(id): Path<i64>) -> ApiResult {
     let u = need_user(&st, &headers)?;
-    let ok = st.db.drop_cli_token(u.id, id)?;
+    let ok = st.db.drop_cli_token(&u.org, u.id, id)?;
     if ok {
         st.db.log(
+            &u.org,
             &u.username,
             "terminal-revoked",
             &u.username,
@@ -1097,13 +1139,13 @@ async fn drop_terminal(State(st): St, headers: HeaderMap, Path(id): Path<i64>) -
 // ───────────────────────────── the person ─────────────────────────────
 
 fn budget_json(st: &AppState, u: &User) -> Value {
-    let rs = st.runtime_settings();
+    let rs = st.runtime_settings(&u.org);
     let limit = if u.key_mode == "own" {
         None
     } else {
         u.budget_usd.or(rs.default_budget_usd)
     };
-    json!({"limit_usd": limit, "spent_usd": st.db.org_spend(u.id, month_start()), "key_mode": u.key_mode})
+    json!({"limit_usd": limit, "spent_usd": st.db.org_spend(&u.org, u.id, month_start()), "key_mode": u.key_mode})
 }
 
 /// `/usage` in a terminal or a sandbox: this person's spend and budget, by gateway token (not
@@ -1111,7 +1153,7 @@ fn budget_json(st: &AppState, u: &User) -> Value {
 async fn token_usage(State(st): St, headers: HeaderMap) -> ApiResult {
     let u = gateway::token_user(&st, &headers).map_err(|(c, m)| ApiError(c, m.into()))?;
     let since = month_start().min(now() - 6 * 86400);
-    let days = st.db.spend_by_day(since, Some(u.id))?;
+    let days = st.db.spend_by_day(&u.org, since, Some(u.id))?;
     Ok(Json(json!({
         "user": u.username,
         "budget": budget_json(&st, &u),
@@ -1129,17 +1171,17 @@ async fn token_team_usage(State(st): St, headers: HeaderMap) -> ApiResult {
             "only administrators can see the team's usage".into(),
         ));
     }
-    let rs = st.runtime_settings();
+    let rs = st.runtime_settings(&u.org);
     let since = month_start();
     let spend: HashMap<i64, Value> = st
         .db
-        .spend_by_user(since)?
+        .spend_by_user(&u.org, since)?
         .into_iter()
         .map(|v| (v["user_id"].as_i64().unwrap_or(0), v))
         .collect();
     let mut users: Vec<Value> = st
         .db
-        .users()?
+        .users(&u.org)?
         .into_iter()
         .map(|p| {
             let limit = if p.key_mode == "own" {
@@ -1163,14 +1205,14 @@ async fn token_team_usage(State(st): St, headers: HeaderMap) -> ApiResult {
     Ok(Json(json!({
         "month_start": since,
         "users": users,
-        "models": st.db.spend_by_model(since)?,
-        "days": st.db.spend_by_day(since, None)?,
+        "models": st.db.spend_by_model(&u.org, since)?,
+        "days": st.db.spend_by_day(&u.org, since, None)?,
     })))
 }
 
 async fn me(State(st): St, headers: HeaderMap) -> ApiResult {
     let u = need_user(&st, &headers)?;
-    let rs = st.runtime_settings();
+    let rs = st.runtime_settings(&u.org);
     let providers: Vec<Value> = st
         .cfg
         .providers
@@ -1180,15 +1222,16 @@ async fn me(State(st): St, headers: HeaderMap) -> ApiResult {
         .collect();
     Ok(Json(json!({
         "user": {"id": u.id, "username": u.username, "name": u.name, "role": u.role, "key_mode": u.key_mode},
+        "org": st.db.org(&u.org).map(|o| json!({"name": o.name, "slug": o.slug})).unwrap_or(Value::Null),
         "admin": u.is_admin(),
         "allowed_modes": rs.allowed_modes,
         "default_model": rs.default_model,
         "allowed_models": rs.allowed_models,
         "budget": budget_json(&st, &u),
-        "keys": st.db.key_hints(u.id)?,
+        "keys": st.db.key_hints(&u.org, u.id)?,
         "providers": providers,
         "version": env!("CARGO_PKG_VERSION"),
-        "has_password": st.db.user_by_name(&u.username)?.and_then(|(_, h)| h).map(|h| !h.is_empty()).unwrap_or(false),
+        "has_password": st.db.account_by_name(&u.username)?.and_then(|a| a.pw_hash).map(|h| !h.is_empty()).unwrap_or(false),
         "sso": st.cfg.sso.is_some(),
     })))
 }
@@ -1199,12 +1242,13 @@ async fn change_password(
     Json(b): Json<Value>,
 ) -> Result<Response, ApiError> {
     let u = need_user(&st, &headers)?;
-    let (_, hash) = st
+    let hash = st
         .db
-        .user_by_name(&u.username)?
-        .ok_or_else(|| bad("account missing"))?;
+        .account_by_name(&u.username)?
+        .ok_or_else(|| bad("account missing"))?
+        .pw_hash
+        .unwrap_or_default();
     let cur = b["current"].as_str().unwrap_or("").to_string();
-    let hash = hash.unwrap_or_default();
     let ok = tokio::task::spawn_blocking(move || crypto::verify_password(&cur, &hash))
         .await
         .unwrap_or(false);
@@ -1216,7 +1260,8 @@ async fn change_password(
         .await
         .map_err(|e| bad(e.to_string()))??;
     st.db.set_password(u.id, &h)?;
-    st.db.log(&u.username, "password-changed", &u.username, "");
+    st.db
+        .log(&u.org, &u.username, "password-changed", &u.username, "");
     // set_password signed out every browser; sign this one back in.
     let cookie = start_session(&st, &u, "")?;
     Ok(([(header::SET_COOKIE, cookie)], Json(json!({"ok": true}))).into_response())
@@ -1245,9 +1290,15 @@ async fn put_own_key(
     }
     let k = check_key(b["key"].as_str().unwrap_or(""))?;
     let (n, c) = st.vault.seal(u.id, &provider, &k)?;
-    st.db.put_key(u.id, &provider, &n, &c, &crypto::hint(&k))?;
     st.db
-        .log(&u.username, "own-key-set", &provider, &crypto::hint(&k));
+        .put_key(&u.org, u.id, &provider, &n, &c, &crypto::hint(&k))?;
+    st.db.log(
+        &u.org,
+        &u.username,
+        "own-key-set",
+        &provider,
+        &crypto::hint(&k),
+    );
     Ok(Json(json!({"ok": true, "hint": crypto::hint(&k)})))
 }
 
@@ -1257,9 +1308,10 @@ async fn drop_own_key(
     Path(provider): Path<String>,
 ) -> ApiResult {
     let u = need_user(&st, &headers)?;
-    let gone = st.db.drop_key(u.id, &provider)?;
+    let gone = st.db.drop_key(&u.org, u.id, &provider)?;
     if gone {
-        st.db.log(&u.username, "own-key-removed", &provider, "");
+        st.db
+            .log(&u.org, &u.username, "own-key-removed", &provider, "");
     }
     Ok(Json(json!({"ok": gone})))
 }
@@ -1316,7 +1368,7 @@ async fn conversations(State(st): St, headers: HeaderMap) -> ApiResult {
         .map(|r| r.live_sessions().into_iter().map(|(s, _)| s).collect())
         .unwrap_or_default();
     Ok(Json(
-        json!({"conversations": st.db.conversations(u.id)?, "live": live}),
+        json!({"conversations": st.db.conversations(&u.org, u.id)?, "live": live}),
     ))
 }
 
@@ -1328,7 +1380,7 @@ async fn rename_conversation(
 ) -> ApiResult {
     let u = need_user(&st, &headers)?;
     Ok(Json(
-        json!({"ok": st.db.rename_conversation(u.id, &id, b["title"].as_str().unwrap_or(""))?}),
+        json!({"ok": st.db.rename_conversation(&u.org, u.id, &id, b["title"].as_str().unwrap_or(""))?}),
     ))
 }
 
@@ -1338,7 +1390,9 @@ async fn forget_conversation(
     Path(id): Path<String>,
 ) -> ApiResult {
     let u = need_user(&st, &headers)?;
-    Ok(Json(json!({"ok": st.db.forget_conversation(u.id, &id)?})))
+    Ok(Json(
+        json!({"ok": st.db.forget_conversation(&u.org, u.id, &id)?}),
+    ))
 }
 
 /// Fuzzy file search for @-mentions, inside one project.
@@ -1495,18 +1549,18 @@ async fn relay(st: Arc<AppState>, u: User, sock: WebSocket) {
             Message::Text(t) => {
                 // Re-read the account each time: a disabled person is cut off at once.
                 st.touch();
-                let Ok(Some(cur)) = st.db.user(user_id) else {
+                let Ok(Some(cur)) = st.db.user(&u.org, user_id) else {
                     break;
                 };
                 if !cur.active {
                     break;
                 }
-                let rs = st.runtime_settings();
+                let rs = st.runtime_settings(&u.org);
                 let pol = Policy {
                     allowed_modes: rs.allowed_modes,
                     allowed_models: rs.allowed_models,
                 };
-                runner.handle_client(conn, t.as_str(), &st.db, &pol);
+                runner.handle_client(conn, t.as_str(), &*st.db, &pol);
             }
             Message::Close(_) => break,
             _ => {}
@@ -1519,17 +1573,17 @@ async fn relay(st: Arc<AppState>, u: User, sock: WebSocket) {
 // ───────────────────────────── admin ─────────────────────────────
 
 async fn admin_overview(State(st): St, headers: HeaderMap) -> ApiResult {
-    need_admin(&st, &headers)?;
-    let rs = st.runtime_settings();
+    let a = need_admin(&st, &headers)?;
+    let rs = st.runtime_settings(&a.org);
     let spend: HashMap<i64, Value> = st
         .db
-        .spend_by_user(month_start())?
+        .spend_by_user(&a.org, month_start())?
         .into_iter()
         .map(|v| (v["user_id"].as_i64().unwrap_or(0), v))
         .collect();
     let users: Vec<Value> = st
         .db
-        .users()?
+        .users(&a.org)?
         .into_iter()
         .map(|u| {
             let r = st.runners.get(u.id);
@@ -1539,7 +1593,7 @@ async fn admin_overview(State(st): St, headers: HeaderMap) -> ApiResult {
                 "key_mode": u.key_mode, "budget_usd": u.budget_usd, "limit_usd": limit,
                 "created": u.created, "last_login": u.last_login,
                 "month": spend.get(&u.id).cloned().unwrap_or(json!({"calls": 0, "cost_usd": 0.0, "org_cost_usd": 0.0, "tokens": 0, "errors": 0})),
-                "own_keys": st.db.key_hints(u.id).unwrap_or_default(),
+                "own_keys": st.db.key_hints(&a.org, u.id).unwrap_or_default(),
                 "runner": r.map(|r| json!({
                     "started": r.started, "connections": r.connections(),
                     "last_activity": r.last_activity.load(std::sync::atomic::Ordering::Relaxed),
@@ -1548,7 +1602,7 @@ async fn admin_overview(State(st): St, headers: HeaderMap) -> ApiResult {
             })
         })
         .collect();
-    let org_keys = st.db.key_hints(0)?;
+    let org_keys = st.db.key_hints(&a.org, 0)?;
     let providers: Vec<Value> = st
         .cfg
         .providers
@@ -1564,12 +1618,14 @@ async fn admin_overview(State(st): St, headers: HeaderMap) -> ApiResult {
         })
         .collect();
     Ok(Json(json!({
+        "org": st.db.org(&a.org)?,
         "users": users,
-        "invites": st.db.invites()?,
+        "invites": st.db.invites(&a.org)?,
         "settings": rs,
         "providers": providers,
         "server": {
             "version": env!("CARGO_PKG_VERSION"),
+            "database": st.db.kind(),
             "sandbox": st.cfg.sandbox.driver, "limits": st.cgroups,
             "memory_mb": st.cfg.sandbox.memory_mb, "max_processes": st.cfg.sandbox.max_processes,
             "idle_minutes": st.cfg.sandbox.idle_minutes,
@@ -1594,7 +1650,7 @@ async fn admin_invite(State(st): St, headers: HeaderMap, Json(b): Json<Value>) -
     if !super::db::valid_username(&username) {
         return Err(bad("usernames use letters, digits and . _ - @"));
     }
-    if st.db.user_by_name(&username)?.is_some() {
+    if st.db.account_by_name(&username)?.is_some() {
         return Err(bad("that username already has an account"));
     }
     if let Some(s) = &st.cfg.sso {
@@ -1610,15 +1666,16 @@ async fn admin_invite(State(st): St, headers: HeaderMap, Json(b): Json<Value>) -
                 s.allowed_domains.join(", ")
             )));
         }
-        let km = st.runtime_settings().default_key_mode;
-        st.db.create_user(&username, "", role, "", &km)?;
-        st.db.log(&a.username, "user-added", &username, role);
+        let km = st.runtime_settings(&a.org).default_key_mode;
+        st.db.create_user(&a.org, &username, "", role, "", &km)?;
+        st.db
+            .log(&a.org, &a.username, "user-added", &username, role);
         return Ok(Json(
             json!({"added": true, "note": "They can now sign in with their company account."}),
         ));
     }
-    let l = make_link(&st.db, "invite", &username, role, None, a.id, 72)?;
-    st.db.log(&a.username, "invite", &username, role);
+    let l = make_link(&*st.db, &a.org, "invite", &username, role, None, a.id, 72)?;
+    st.db.log(&a.org, &a.username, "invite", &username, role);
     Ok(Json(json!({"link": st.link(&l), "expires_hours": 72})))
 }
 
@@ -1628,9 +1685,9 @@ async fn admin_revoke_invite(
     Path(id): Path<String>,
 ) -> ApiResult {
     let a = need_admin(&st, &headers)?;
-    let ok = st.db.revoke_invite(&id)?;
+    let ok = st.db.revoke_invite(&a.org, &id)?;
     if ok {
-        st.db.log(&a.username, "invite-revoked", &id, "");
+        st.db.log(&a.org, &a.username, "invite-revoked", &id, "");
     }
     Ok(Json(json!({"ok": ok})))
 }
@@ -1644,17 +1701,21 @@ async fn admin_update_user(
     let a = need_admin(&st, &headers)?;
     let u = st
         .db
-        .user(id)?
+        .user(&a.org, id)?
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such account".into()))?;
-    let demote = b["role"].as_str().map(|r| r != "admin").unwrap_or(false);
+    let patch = MemberPatch::parse(&b).map_err(|e| bad(e.to_string()))?;
+    if patch.role.is_some() && u.is_owner() {
+        return Err(bad("the owner's role can't be changed"));
+    }
+    let demote = patch.role.as_deref().map(|r| r != "admin").unwrap_or(false);
     let disable = b["active"].as_bool() == Some(false);
-    if (demote || disable) && u.is_admin() && u.active && st.db.active_admins()? <= 1 {
+    if (demote || disable) && u.is_admin() && u.active && st.db.active_admins(&a.org)? <= 1 {
         return Err(bad("this is the last active admin"));
     }
     if disable && u.id == a.id {
         return Err(bad("you can't disable your own account"));
     }
-    st.db.update_user(id, &b)?;
+    st.db.update_user(&a.org, id, &patch)?;
     if disable {
         st.runners.stop_user(id);
     }
@@ -1664,8 +1725,13 @@ async fn admin_update_user(
             changes.push(format!("{k}={v}"));
         }
     }
-    st.db
-        .log(&a.username, "user-updated", &u.username, &changes.join(" "));
+    st.db.log(
+        &a.org,
+        &a.username,
+        "user-updated",
+        &u.username,
+        &changes.join(" "),
+    );
     Ok(Json(json!({"ok": true})))
 }
 
@@ -1673,19 +1739,34 @@ async fn admin_reset(State(st): St, headers: HeaderMap, Path(id): Path<i64>) -> 
     let a = need_admin(&st, &headers)?;
     let u = st
         .db
-        .user(id)?
+        .user(&a.org, id)?
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such account".into()))?;
-    let l = make_link(&st.db, "reset", &u.username, &u.role, Some(u.id), a.id, 24)?;
-    st.db.log(&a.username, "password-link", &u.username, "");
+    let l = make_link(
+        &*st.db,
+        &a.org,
+        "reset",
+        &u.username,
+        &u.role,
+        Some(u.id),
+        a.id,
+        24,
+    )?;
+    st.db
+        .log(&a.org, &a.username, "password-link", &u.username, "");
     Ok(Json(json!({"link": st.link(&l), "expires_hours": 24})))
 }
 
 async fn admin_stop(State(st): St, headers: HeaderMap, Path(id): Path<i64>) -> ApiResult {
     let a = need_admin(&st, &headers)?;
+    // Only people in the admin's own organisation.
+    let u = st
+        .db
+        .user(&a.org, id)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such account".into()))?;
     let ok = st.runners.stop_user(id);
     if ok {
-        let name = st.db.user(id)?.map(|u| u.username).unwrap_or_default();
-        st.db.log(&a.username, "session-stopped", &name, "");
+        st.db
+            .log(&a.org, &a.username, "session-stopped", &u.username, "");
     }
     Ok(Json(json!({"ok": ok})))
 }
@@ -1702,9 +1783,15 @@ async fn admin_put_key(
     }
     let k = check_key(b["key"].as_str().unwrap_or(""))?;
     let (n, c) = st.vault.seal(0, &provider, &k)?;
-    st.db.put_key(0, &provider, &n, &c, &crypto::hint(&k))?;
     st.db
-        .log(&a.username, "org-key-set", &provider, &crypto::hint(&k));
+        .put_key(&a.org, 0, &provider, &n, &c, &crypto::hint(&k))?;
+    st.db.log(
+        &a.org,
+        &a.username,
+        "org-key-set",
+        &provider,
+        &crypto::hint(&k),
+    );
     Ok(Json(json!({"ok": true, "hint": crypto::hint(&k)})))
 }
 
@@ -1714,9 +1801,10 @@ async fn admin_drop_key(
     Path(provider): Path<String>,
 ) -> ApiResult {
     let a = need_admin(&st, &headers)?;
-    let ok = st.db.drop_key(0, &provider)?;
+    let ok = st.db.drop_key(&a.org, 0, &provider)?;
     if ok {
-        st.db.log(&a.username, "org-key-removed", &provider, "");
+        st.db
+            .log(&a.org, &a.username, "org-key-removed", &provider, "");
     }
     Ok(Json(json!({"ok": ok})))
 }
@@ -1724,24 +1812,39 @@ async fn admin_drop_key(
 async fn admin_settings(State(st): St, headers: HeaderMap, Json(b): Json<Value>) -> ApiResult {
     let a = need_admin(&st, &headers)?;
     const MODES: &[&str] = &["default", "accept-edits", "plan", "bypass"];
+    if let Some(v) = b.get("org_name") {
+        let n = v.as_str().ok_or_else(|| bad("org_name must be text"))?;
+        let before = st.db.org(&a.org)?.name;
+        if n.trim() != before {
+            st.db.rename_org(&a.org, n)?;
+            st.db.log(
+                &a.org,
+                &a.username,
+                "organisation-renamed",
+                n.trim(),
+                &before,
+            );
+        }
+    }
     if let Some(v) = b.get("default_model") {
         let m = v
             .as_str()
             .ok_or_else(|| bad("default_model must be text"))?;
-        st.db.set_setting("default_model", &json!(m.trim()))?;
+        st.db
+            .set_setting(&a.org, "default_model", &json!(m.trim()))?;
     }
     if let Some(v) = b.get("default_key_mode") {
         let m = v
             .as_str()
             .filter(|m| *m == "org" || *m == "own")
             .ok_or_else(|| bad("default_key_mode must be org or own"))?;
-        st.db.set_setting("default_key_mode", &json!(m))?;
+        st.db.set_setting(&a.org, "default_key_mode", &json!(m))?;
     }
     if let Some(v) = b.get("default_budget_usd") {
         if !(v.is_null() || v.as_f64().map(|x| x >= 0.0).unwrap_or(false)) {
             return Err(bad("default_budget_usd must be a number ≥ 0 or empty"));
         }
-        st.db.set_setting("default_budget_usd", v)?;
+        st.db.set_setting(&a.org, "default_budget_usd", v)?;
     }
     if let Some(v) = b.get("allowed_modes") {
         let m: Vec<String> =
@@ -1751,7 +1854,7 @@ async fn admin_settings(State(st): St, headers: HeaderMap, Json(b): Json<Value>)
                 "allowed_modes: choose from default, accept-edits, plan, bypass",
             ));
         }
-        st.db.set_setting("allowed_modes", &json!(m))?;
+        st.db.set_setting(&a.org, "allowed_modes", &json!(m))?;
     }
     if let Some(v) = b.get("allowed_models") {
         let m: Vec<String> =
@@ -1761,14 +1864,14 @@ async fn admin_settings(State(st): St, headers: HeaderMap, Json(b): Json<Value>)
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        st.db.set_setting("allowed_models", &json!(m))?;
+        st.db.set_setting(&a.org, "allowed_models", &json!(m))?;
     }
     if let Some(v) = b.get("egress_mode") {
         let m = v
             .as_str()
             .filter(|m| *m == "allowlist" || *m == "open")
             .ok_or_else(|| bad("egress_mode must be allowlist or open"))?;
-        st.db.set_setting("egress_mode", &json!(m))?;
+        st.db.set_setting(&a.org, "egress_mode", &json!(m))?;
     }
     if let Some(v) = b.get("egress_allow") {
         let m: Vec<String> =
@@ -1791,7 +1894,7 @@ async fn admin_settings(State(st): St, headers: HeaderMap, Json(b): Json<Value>)
                 )));
             }
         }
-        st.db.set_setting("egress_allow", &json!(m))?;
+        st.db.set_setting(&a.org, "egress_allow", &json!(m))?;
     }
     if let Some(v) = b.get("policy") {
         if !v.is_object() {
@@ -1800,16 +1903,16 @@ async fn admin_settings(State(st): St, headers: HeaderMap, Json(b): Json<Value>)
         // Must be a valid managed policy.
         serde_json::from_value::<vmax_core::managed::ManagedPolicy>(v.clone())
             .map_err(|e| bad(format!("policy: {e}")))?;
-        st.db.set_setting("policy", v)?;
+        st.db.set_setting(&a.org, "policy", v)?;
     }
     let keys: Vec<&str> = b
         .as_object()
         .map(|o| o.keys().map(|k| k.as_str()).collect())
         .unwrap_or_default();
     st.db
-        .log(&a.username, "settings-changed", &keys.join(","), "");
+        .log(&a.org, &a.username, "settings-changed", &keys.join(","), "");
     Ok(Json(
-        json!({"ok": true, "settings": st.runtime_settings(), "note": "policy changes apply when a person's session next starts"}),
+        json!({"ok": true, "settings": st.runtime_settings(&a.org), "note": "policy changes apply when a person's session next starts"}),
     ))
 }
 
@@ -1820,8 +1923,13 @@ async fn admin_stop_server(State(st): St, headers: HeaderMap) -> ApiResult {
             "stopping the machine isn't set up on this server (idle_stop in server.json)",
         ));
     }
-    st.db
-        .log(&a.username, "machine-stopped", "", "from the admin page");
+    st.db.log(
+        &a.org,
+        &a.username,
+        "machine-stopped",
+        "",
+        "from the admin page",
+    );
     let s = st.clone();
     tokio::spawn(async move { super::stop_machine(&s).await });
     Ok(Json(json!({"ok": true})))
@@ -1837,12 +1945,13 @@ async fn metrics(State(st): St, ConnectInfo(peer): ConnectInfo<SocketAddr>) -> R
     let today = now() - now().rem_euclid(86400);
     let spend: f64 = st
         .db
-        .spend_by_user(today)
+        .home_org()
+        .and_then(|o| st.db.spend_by_user(&o, today))
         .unwrap_or_default()
         .iter()
         .map(|v| v["cost_usd"].as_f64().unwrap_or(0.0))
         .sum();
-    let users = st.db.users().map(|u| u.len()).unwrap_or(0);
+    let users = st.db.user_count().unwrap_or(0);
     let body = format!(
         "# TYPE vmax_active_sandboxes gauge\nved_active_sandboxes {}\n\
          # TYPE vmax_open_tabs gauge\nved_open_tabs {}\n\
@@ -1863,8 +1972,8 @@ async fn metrics(State(st): St, ConnectInfo(peer): ConnectInfo<SocketAddr>) -> R
 }
 
 async fn admin_log(State(st): St, headers: HeaderMap) -> ApiResult {
-    need_admin(&st, &headers)?;
-    Ok(Json(json!({"log": st.db.admin_log(300)?})))
+    let a = need_admin(&st, &headers)?;
+    Ok(Json(json!({"log": st.db.admin_log(&a.org, 300)?})))
 }
 
 async fn admin_usage(
@@ -1872,7 +1981,7 @@ async fn admin_usage(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    need_admin(&st, &headers)?;
+    let a = need_admin(&st, &headers)?;
     let days: i64 = q
         .get("days")
         .and_then(|d| d.parse().ok())
@@ -1881,8 +1990,8 @@ async fn admin_usage(
     let since = now() - days * 86400;
     Ok(Json(json!({
         "days": days,
-        "by_day": st.db.spend_by_day(since, None)?,
-        "by_user": st.db.spend_by_user(since)?,
+        "by_day": st.db.spend_by_day(&a.org, since, None)?,
+        "by_user": st.db.spend_by_user(&a.org, since)?,
     })))
 }
 

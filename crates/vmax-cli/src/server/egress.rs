@@ -175,7 +175,7 @@ async fn handle(st: Arc<AppState>, mut sock: TcpStream) -> anyhow::Result<()> {
         .and_then(|b| String::from_utf8(b).ok())
         .and_then(|s| s.split_once(':').map(|(_, p)| p.to_string()))
         .unwrap_or_default();
-    let Some(uid) = st.runners.user_for_token(&crypto::token_hash(&token)) else {
+    let Some((org, uid)) = st.runners.user_for_token(&crypto::token_hash(&token)) else {
         reply(&mut sock, 407, "this proxy is only for V-max sessions").await;
         return Ok(());
     };
@@ -197,7 +197,7 @@ async fn handle(st: Arc<AppState>, mut sock: TcpStream) -> anyhow::Result<()> {
         .trim_end_matches(']')
         .to_string();
     let port: u16 = port.parse().unwrap_or(0);
-    let rs = st.runtime_settings();
+    let rs = st.runtime_settings(&org);
     let allowed = rs.egress_mode == "open" || host_allowed(&rs.egress_allow, &host);
     if port != 443 || !allowed {
         st.egress
@@ -217,12 +217,13 @@ async fn handle(st: Arc<AppState>, mut sock: TcpStream) -> anyhow::Result<()> {
         if log {
             let name = st
                 .db
-                .user(uid)
+                .user(&org, uid)
                 .ok()
                 .flatten()
                 .map(|u| u.username)
                 .unwrap_or_default();
             st.db.log(
+                &org,
                 &name,
                 "internet-blocked",
                 &format!("{host}:{port}"),

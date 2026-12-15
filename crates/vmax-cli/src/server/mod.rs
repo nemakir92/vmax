@@ -108,6 +108,10 @@ pub struct ServerConfig {
     pub quota_command: Vec<String>,
     /// Disk limit per person (GB) passed to `quota_command`.
     pub disk_gb: u64,
+    /// Where accounts, keys and usage are kept: "sqlite" (a file in the data folder, the default)
+    /// or a postgres:// URL. `VMAX_SERVER_DATABASE_URL` overrides it, so the password can stay
+    /// out of this file.
+    pub database: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,6 +165,7 @@ impl Default for ServerConfig {
             origin_secret: None,
             quota_command: vec![],
             disk_gb: 20,
+            database: None,
         }
     }
 }
@@ -248,8 +253,9 @@ impl AppState {
             .store(db::now(), std::sync::atomic::Ordering::Relaxed);
     }
 
-    pub fn runtime_settings(&self) -> RuntimeSettings {
-        let g = |k: &str| self.db.setting(k);
+    /// An organisation's runtime settings.
+    pub fn runtime_settings(&self, org: &db::OrgScope) -> RuntimeSettings {
+        let g = |k: &str| self.db.setting(org, k);
         let strings = |v: Option<Value>, d: &[&str]| -> Vec<String> {
             v.and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_else(|| d.iter().map(|s| s.to_string()).collect())
@@ -302,10 +308,11 @@ impl AppState {
     }
 
     pub async fn runner_for(&self, user: &db::User) -> Result<Arc<runner::Runner>> {
-        let rs = self.runtime_settings();
+        let rs = self.runtime_settings(&user.org);
         let providers = self.sandbox_providers();
         self.runners
             .ensure(
+                &user.org,
                 user.id,
                 &user.username,
                 runner::Launch {
@@ -360,6 +367,10 @@ pub async fn stop_machine(st: &AppState) {
 }
 
 fn daily_backup(st: &AppState) -> Result<()> {
+    if st.db.kind() != "sqlite" {
+        // Postgres is backed up by pg_dump or the provider's snapshots.
+        return Ok(());
+    }
     let dir = st.data.join("backups");
     std::fs::create_dir_all(&dir)?;
     let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
@@ -402,8 +413,10 @@ fn notify_ready() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn make_link(
     db: &db::Db,
+    org: &db::OrgScope,
     kind: &str,
     username: &str,
     role: &str,
@@ -413,6 +426,7 @@ pub fn make_link(
 ) -> Result<String> {
     let t = crypto::token();
     db.add_invite(
+        org,
         &crypto::token_hash(&t),
         kind,
         username,
@@ -477,8 +491,9 @@ pub fn data_dir(arg: Option<PathBuf>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/var/lib/vmax-server"))
 }
 
-fn open_db(data: &Path) -> Result<db::Db> {
-    db::Db::open(&data.join("vmax.db"))
+fn open_db(data: &Path) -> Result<Arc<db::Db>> {
+    let configured = ServerConfig::load(data).ok().and_then(|c| c.database);
+    db::open(data, db::database_url(configured.as_deref()).as_deref())
 }
 
 pub async fn run(cmd: ServerCmd, data: PathBuf) -> Result<i32> {
@@ -518,14 +533,15 @@ pub async fn run(cmd: ServerCmd, data: PathBuf) -> Result<i32> {
             };
             crypto::Vault::open(&data)?;
             let db = open_db(&data)?;
+            let org = db.home_org()?;
             if db.user_count()? > 0 {
                 println!("accounts already exist; use `vmax server add-user` or `reset-password`");
             } else {
                 if !db::valid_username(&admin) {
                     bail!("bad admin username");
                 }
-                let l = make_link(&db, "invite", &admin, "admin", None, 0, 24)?;
-                db.log("cli", "init", &admin, "");
+                let l = make_link(&*db, &org, "invite", &admin, "admin", None, 0, 24)?;
+                db.log(&org, "cli", "init", &admin, "");
                 println!(
                     "\nOpen this link within 24 hours to set the password for '{admin}':\n  {}{l}\n",
                     cfg.base_url()
@@ -543,12 +559,13 @@ pub async fn run(cmd: ServerCmd, data: PathBuf) -> Result<i32> {
             if !db::valid_username(&username) {
                 bail!("usernames use letters, digits and . _ - @");
             }
-            if db.user_by_name(&username)?.is_some() {
+            if db.account_by_name(&username)?.is_some() {
                 bail!("'{username}' already has an account; use `vmax server reset-password`");
             }
+            let org = db.home_org()?;
             let role = if admin { "admin" } else { "member" };
-            let l = make_link(&db, "invite", &username, role, None, 0, 72)?;
-            db.log("cli", "invite", &username, role);
+            let l = make_link(&*db, &org, "invite", &username, role, None, 0, 72)?;
+            db.log(&org, "cli", "invite", &username, role);
             println!(
                 "Sign-up link for {username} (valid 3 days):\n  {}{l}",
                 cfg.base_url()
@@ -558,11 +575,12 @@ pub async fn run(cmd: ServerCmd, data: PathBuf) -> Result<i32> {
         ServerCmd::ResetPassword { username } => {
             let cfg = ServerConfig::load(&data)?;
             let db = open_db(&data)?;
-            let (u, _) = db
-                .user_by_name(&username)?
+            let org = db.home_org()?;
+            let u = db
+                .member_by_name(&org, &username)?
                 .ok_or_else(|| anyhow!("no account '{username}'"))?;
-            let l = make_link(&db, "reset", &u.username, &u.role, Some(u.id), 0, 24)?;
-            db.log("cli", "reset-password", &u.username, "");
+            let l = make_link(&*db, &org, "reset", &u.username, &u.role, Some(u.id), 0, 24)?;
+            db.log(&org, "cli", "reset-password", &u.username, "");
             println!(
                 "Password link for {} (valid 24 hours):\n  {}{l}",
                 u.username,
@@ -589,9 +607,10 @@ pub async fn run(cmd: ServerCmd, data: PathBuf) -> Result<i32> {
             if key.is_empty() || key.chars().any(char::is_whitespace) {
                 bail!("that doesn't look like an API key");
             }
+            let org = db.home_org()?;
             let (n, c) = vault.seal(0, &provider, key)?;
-            db.put_key(0, &provider, &n, &c, &crypto::hint(key))?;
-            db.log("cli", "set-key", &provider, &crypto::hint(key));
+            db.put_key(&org, 0, &provider, &n, &c, &crypto::hint(key))?;
+            db.log(&org, "cli", "set-key", &provider, &crypto::hint(key));
             println!(
                 "saved the organisation key for {provider} ({})",
                 crypto::hint(key)
@@ -600,14 +619,22 @@ pub async fn run(cmd: ServerCmd, data: PathBuf) -> Result<i32> {
         }
         ServerCmd::DisableUser { username } => {
             let db = open_db(&data)?;
-            let (u, _) = db
-                .user_by_name(&username)?
+            let org = db.home_org()?;
+            let u = db
+                .member_by_name(&org, &username)?
                 .ok_or_else(|| anyhow!("no account '{username}'"))?;
-            if u.is_admin() && u.active && db.active_admins()? <= 1 {
+            if u.is_admin() && u.active && db.active_admins(&org)? <= 1 {
                 bail!("'{}' is the last active admin", u.username);
             }
-            db.update_user(u.id, &json!({"active": false}))?;
-            db.log("cli", "user-updated", &u.username, "active=false");
+            db.update_user(
+                &org,
+                u.id,
+                &db::MemberPatch {
+                    active: Some(false),
+                    ..Default::default()
+                },
+            )?;
+            db.log(&org, "cli", "user-updated", &u.username, "active=false");
             println!(
                 "disabled {} (signed out everywhere; terminals revoked)",
                 u.username
@@ -618,27 +645,43 @@ pub async fn run(cmd: ServerCmd, data: PathBuf) -> Result<i32> {
             let db = open_db(&data)?;
             let id = match (&username, all) {
                 (Some(n), _) => Some(
-                    db.user_by_name(n)?
+                    db.account_by_name(n)?
                         .ok_or_else(|| anyhow!("no account '{n}'"))?
-                        .0
                         .id,
                 ),
                 (None, true) => None,
                 (None, false) => bail!("give a username, or --all"),
             };
             let n = db.clear_sso(id)?;
-            db.log("cli", "sso-reset", username.as_deref().unwrap_or("all"), "");
+            let org = db.home_org()?;
+            db.log(
+                &org,
+                "cli",
+                "sso-reset",
+                username.as_deref().unwrap_or("all"),
+                "",
+            );
             println!("{n} account(s) will bind to the sign-in provider at their next sign-in");
             Ok(0)
         }
         ServerCmd::Status => {
             let cfg = ServerConfig::load(&data)?;
             let db = open_db(&data)?;
+            let org = db.home_org()?;
+            let o = db.org(&org)?;
             println!("data:    {}", data.display());
+            println!(
+                "database: {}",
+                match db::database_url(cfg.database.as_deref()) {
+                    Some(u) => db::redact_url(&u),
+                    None => format!("sqlite ({})", data.join("vmax.db").display()),
+                }
+            );
+            println!("organisation: {} ({})", o.name, o.slug);
             println!("address: {} (public: {})", cfg.listen, cfg.base_url());
             println!("sandbox: {}", cfg.sandbox.driver);
             let keys: Vec<String> = db
-                .key_hints(0)?
+                .key_hints(&org, 0)?
                 .iter()
                 .map(|k| {
                     format!(
@@ -656,7 +699,7 @@ pub async fn run(cmd: ServerCmd, data: PathBuf) -> Result<i32> {
                     keys.join(", ")
                 }
             );
-            for u in db.users()? {
+            for u in db.users(&org)? {
                 println!(
                     "  {:<24} {:<7} {:<8} keys:{}",
                     u.username,
@@ -737,7 +780,7 @@ async fn start(data: PathBuf, allow_no_sandbox: bool, allow_root: bool) -> Resul
         None => std::env::current_exe()?,
     };
     let vault = crypto::Vault::open(&data)?;
-    let db = Arc::new(open_db(&data)?);
+    let db = open_db(&data)?;
     let cgroup = runner::cgroup_setup();
     let listener = tokio::net::TcpListener::bind(&cfg.listen)
         .await
@@ -830,12 +873,15 @@ async fn start(data: PathBuf, allow_no_sandbox: bool, allow_root: bool) -> Resul
                     && now - last > (is.after_minutes.max(1) * 60) as i64
                     && now - s.started > (is.min_uptime_minutes * 60) as i64
                 {
-                    s.db.log(
-                        "server",
-                        "machine-stopped",
-                        "",
-                        &format!("idle for {} min", is.after_minutes),
-                    );
+                    if let Ok(o) = s.db.home_org() {
+                        s.db.log(
+                            &o,
+                            "server",
+                            "machine-stopped",
+                            "",
+                            &format!("idle for {} min", is.after_minutes),
+                        );
+                    }
                     stop_machine(&s).await;
                     break;
                 }

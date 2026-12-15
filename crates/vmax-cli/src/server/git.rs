@@ -130,13 +130,13 @@ pub async fn proxy(
         .get("x-vmax-gateway")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let Some(uid) = st.runners.user_for_token(&crypto::token_hash(presented)) else {
+    let Some((org, uid)) = st.runners.user_for_token(&crypto::token_hash(presented)) else {
         return plain(
             StatusCode::UNAUTHORIZED,
             "V-max Server: this Git request didn't come from a running session",
         );
     };
-    let Ok(Some(user)) = st.db.user(uid) else {
+    let Ok(Some(user)) = st.db.user(&org, uid) else {
         return plain(StatusCode::FORBIDDEN, "account disabled");
     };
     if !user.active {
@@ -162,7 +162,7 @@ pub async fn proxy(
         );
     };
     st.touch();
-    let token = match st.db.key(user.id, &key_name(&gh.host)) {
+    let token = match st.db.key(&org, user.id, &key_name(&gh.host)) {
         Ok(Some((n, c))) => st
             .vault
             .open_secret(user.id, &key_name(&gh.host), &n, &c)
@@ -212,6 +212,7 @@ pub async fn proxy(
     let status = resp.status();
     if push && path.ends_with("/git-receive-pack") {
         st.db.log(
+            &org,
             &user.username,
             "git-push",
             &format!("{}/{}", gh.host, path.trim_end_matches("/git-receive-pack")),

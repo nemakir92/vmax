@@ -3,7 +3,22 @@
 All notable changes. Versions follow [semantic versioning](https://semver.org); before 1.0, minor
 versions may change behaviour.
 
-## Unreleased
+## 0.20.0
+**V-max Server: organisations and Postgres (Project K, step 1)**
+- Every record on a V-max Server now belongs to an organisation, and the storage layer won't run a
+  query on an organisation's records without proof that the caller belongs to it. Settings that
+  were server-wide (policy, default and allowed models, budgets, internet access) are now the
+  organisation's. The first admin is the organisation's owner. Admins rename the organisation in
+  Settings; its name shows at the top of the admin page and in `vmax server status`.
+- Postgres as an alternative to SQLite: set `"database": "postgres://…"` in `server.json` or
+  `VMAX_SERVER_DATABASE_URL`. Tables are created and migrated on start-up, TLS is verified
+  (`sslrootcert=` for a private CA), and row-level security checks the organisation of every row
+  a second time. See [docs/server.md](docs/server.md#database).
+- Upgrading needs no steps: on first start the server copies `vmax.db` to `vmax.db.pre-k` and moves
+  everything into one organisation in a single transaction. People stay signed in, in browsers
+  and terminals.
+- Fix: an admin could stop a running session by account id without that account being checked.
+
 **Licence: Apache-2.0**
 - V-max is now licensed under the Apache License 2.0 (was MIT), which adds an explicit patent
   licence from contributors. Releases up to and including 0.19.0 remain available under MIT. A

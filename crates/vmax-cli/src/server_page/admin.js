@@ -77,6 +77,7 @@
   function render() {
     if (!data) return;
     const s = data.server;
+    put($("org-name"), " · " + data.org.name);
     put($("server"), "V-max " + s.version + " · sandbox " + s.sandbox + (s.limits ? " · limits on" : " · limits off") +
       (s.idle_stop ? " · stops after " + s.idle_stop + " min idle " : " "),
       s.idle_stop ? h("button", { class: "btn ghost small", onclick: async () => {
@@ -123,6 +124,8 @@
       const roleSel = h("select", { "aria-label": "Role of " + u.username, onchange: (e) => act(() => api("PATCH", "/api/admin/users/" + u.id, { role: e.target.value }), "Role changed") },
         h("option", { value: "member" }, "Member"), h("option", { value: "admin" }, "Admin"));
       roleSel.value = u.role;
+      // The owner's role is fixed (they can also delete the organisation, later).
+      const roleCell = u.role === "owner" ? h("span", { class: "tag on", title: "The organisation's owner" }, "Owner") : roleSel;
       const keySel = h("select", { "aria-label": "Keys used by " + u.username, onchange: (e) => act(() => api("PATCH", "/api/admin/users/" + u.id, { key_mode: e.target.value }), "Saved") },
         h("option", { value: "org" }, "Organisation"), h("option", { value: "own" }, "Their own"));
       keySel.value = u.key_mode;
@@ -132,7 +135,7 @@
             u.limit_usd != null ? h("span", { class: "muted" }, " / " + money(u.limit_usd)) : null);
       return h("tr", {},
         h("td", {}, h("div", {}, u.name || u.username), h("div", { class: "muted" }, u.username)),
-        h("td", {}, roleSel),
+        h("td", {}, roleCell),
         h("td", {}, u.active ? h("span", { class: "tag on" }, "active") : h("span", { class: "tag off" }, "disabled")),
         h("td", {}, keySel, u.key_mode === "own" ? h("div", { class: "muted note-inline" }, (u.own_keys || []).map((k) => k.provider + " " + k.hint).join(", ") || "no keys yet") : null),
         h("td", {}, budget),
@@ -189,6 +192,7 @@
   // ── settings ──
   function settings() {
     const s = data.settings;
+    const orgName = h("input", { value: data.org.name, maxlength: "80", "aria-label": "Organisation name" });
     const model = h("input", { value: s.default_model, "aria-label": "Default model" });
     const km = h("select", { "aria-label": "Default keys for new accounts" }, h("option", { value: "org" }, "Organisation keys"), h("option", { value: "own" }, "Their own keys"));
     km.value = s.default_key_mode;
@@ -213,6 +217,7 @@
       let pol;
       try { pol = JSON.parse(policy.value); } catch (e) { msg.textContent = "Policy: " + e.message; return; }
       await act(() => api("PUT", "/api/admin/settings", {
+        org_name: orgName.value.trim(),
         default_model: model.value.trim(),
         default_key_mode: km.value,
         default_budget_usd: budget.value === "" ? null : Number(budget.value),
@@ -224,6 +229,8 @@
       }), "Settings saved (policy changes apply to sessions that start from now)");
     } }, "Save settings");
     put($("tab-settings"), 
+      h("div", { class: "panel grid2" }, h("h2", {}, "Organisation"),
+        h("label", {}, "Name, shown to everyone in it", orgName)),
       h("div", { class: "panel grid2" }, h("h2", {}, "Defaults"),
         h("label", {}, "Default model (provider/model)", model),
         h("label", {}, "API keys for new accounts", km),
@@ -242,7 +249,7 @@
         policy),
       msg, save,
       h("div", { class: "panel note" }, h("h2", {}, "Server"),
-        h("p", { class: "muted" }, "Address " + data.server.public_url + " · sandbox " + data.server.sandbox +
+        h("p", { class: "muted" }, "Address " + data.server.public_url + " · database " + data.server.database + " · sandbox " + data.server.sandbox +
           " · per-person limits " + (data.server.limits ? data.server.memory_mb + " MiB memory, " + data.server.max_processes + " processes" : "off (see docs/server.md)") +
           " · idle sessions stop after " + data.server.idle_minutes + " min. These are set in server.json.")));
   }

@@ -29,7 +29,7 @@ Everything is stored in one data folder (default `/var/lib/vmax-server`, mode 07
 | Path | Contents |
 |---|---|
 | `server.json` | Deployment settings (below) |
-| `vmax.db` | SQLite: accounts, sign-ins, invites, encrypted keys, the spend ledger, conversation titles, runtime settings, the admin log |
+| `vmax.db` | SQLite: the organisation and its settings, accounts and memberships, sign-ins, invites, encrypted keys, the spend ledger, conversation titles, the admin log. Or keep all of this in Postgres (see [Database](#database)) |
 | `master.key` | 32-byte key that encrypts API keys at rest (AES-256-GCM). Or set `VMAX_SERVER_MASTER_KEY` (base64) and keep it out of the folder |
 | `users/<id>/work` | The person's projects (`/work` in their sandbox) |
 | `users/<id>/home` | Their V-max home (`/home/vmax`): sessions, settings, usage log |
@@ -116,8 +116,45 @@ unavailable inside a person's session; the per-person sandbox is still the bound
 | `idle_stop` | `{"after_minutes": 30, "min_uptime_minutes": 15, "command": ["systemctl", "poweroff"]}`: power the machine off when nobody has used V-max for a while; also enables the admin page's **Stop server** button |
 | `origin_secret` | `{"header": "X-Origin-Verify", "value_env": "VMAX_ORIGIN_SECRET"}`: requests not from this machine must carry this header (set by your CDN or proxy) |
 | `quota_command`, `disk_gb` | Run `<command> <user id> <work> <home> <GB>` when a sandbox starts, to set a disk limit (the AWS setup uses XFS project quotas instead) |
+| `database` | `"sqlite"` (the default: `vmax.db` in the data folder) or a `postgres://` URL. `VMAX_SERVER_DATABASE_URL` overrides it, so the password can live in `/etc/vmax-server.env` instead of this file |
 
 Restart the service after changing it. Changes made in the admin page apply without a restart.
+
+## Database
+
+V-max Server keeps its records in SQLite by default: one file, `vmax.db`, backed up daily to
+`backups/` (the last 7 days). For large installs, or to run more than one server in front of the
+same data later, use Postgres 14 or newer:
+
+```bash
+# As a Postgres superuser: an ordinary role that owns an empty database
+psql -c "CREATE ROLE vmax LOGIN PASSWORD '…'"
+psql -c "CREATE DATABASE vmax OWNER vmax"
+# In /etc/vmax-server.env (read by the service)
+VMAX_SERVER_DATABASE_URL=postgres://vmax:…@db.internal:5432/vmax?sslmode=require
+```
+
+The server creates its tables on first start and moves them forward on upgrades, one numbered
+step at a time (several servers starting together take turns). Add `sslrootcert=/path/ca.pem` for
+a private certificate authority, such as Amazon RDS's bundle; TLS certificates are always
+verified. `pool=16` changes the number of connections (default 8). Back Postgres up with `pg_dump`
+or your provider's snapshots: the daily copy in `backups/` is for SQLite only.
+
+**Organisations.** Every record belongs to an organisation. A server set up with `vmax server
+init` has one, named "My organisation" until an admin renames it (Settings → Organisation). Its
+first admin is its **owner**, whose role can't be changed. On Postgres, row-level security checks
+every table a second time, so a query can only see the organisation it runs for. That check does
+not apply to superusers or roles with `BYPASSRLS`, so connect as an ordinary role like the one
+above; the server warns at start-up if it can't rely on it.
+
+**Upgrading from 0.19 or earlier.** Install the new version and restart; nothing else to do. On
+first start the server copies `vmax.db` to `vmax.db.pre-k`, then, in one transaction, puts
+everything into one organisation: settings, accounts (with their roles, key modes, budgets and
+status), keys, usage, conversations, sign-ins and terminals, so nobody has to sign in again. The
+oldest active admin becomes the owner. To go back, stop the server, delete `vmax.db-wal` and
+`vmax.db-shm` if they exist, copy `vmax.db.pre-k` over `vmax.db` and install the previous version.
+Changes made since the upgrade are lost. Upgrading again later takes a new copy
+(`vmax.db.pre-k-<date and time>`).
 
 ## Single sign-on
 
@@ -185,7 +222,8 @@ whether this is enforced.
 
 **People.** Invite (one-time sign-up link, 3 days), change role (member or admin), disable (signs
 them out and stops their sandbox at once), make a password link (24 hours; signs out every
-browser), stop a running session. The last active admin can't be demoted or disabled.
+browser), stop a running session. The last active admin can't be demoted or disabled. The
+organisation's owner (its first admin) is an admin whose role can't be changed.
 
 **Who pays for model calls.** Per person: *Organisation* (the organisation's key, within a monthly
 budget) or *Their own* (the person adds their own key in Settings; no budget). The default for new
@@ -224,7 +262,7 @@ vmax server set-key openai  < key.txt
 | Concern | How V-max Server handles it |
 |---|---|
 | One person reading another's files | Each sandbox has its own mount, PID, IPC and UTS namespaces and sees only that person's `work` and `home`. The data folder, other people's folders and the host's home folders are not mounted |
-| The agent reading API keys | Keys are encrypted in `vmax.db` (or in the server's environment) and never enter a sandbox. Inside, providers point at the gateway with a token that only works on this server, for that person, within their budget and the model allowlist, and dies with the sandbox. The token is passed in the environment, not on a command line |
+| The agent reading API keys | Keys are encrypted in the database (or in the server's environment) and never enter a sandbox. Inside, providers point at the gateway with a token that only works on this server, for that person, within their budget and the model allowlist, and dies with the sandbox. The token is passed in the environment, not on a command line |
 | Changing the rules from inside | The policy file is read-only in the sandbox; the relay refuses methods and modes the server doesn't allow (`auth/login`, `shutdown`, bypass unless enabled) and pins every working folder inside `/work`; spend is counted outside the sandbox |
 | Stolen sessions and cross-site attacks | Random session cookies stored only as hashes, HttpOnly + SameSite=Strict (+ Secure on https); state-changing calls need an `X-Vmax` header and a same-site Origin; the WebSocket checks Origin; strict CSP with no inline script; no framing by other sites |
 | Password guessing | Argon2id hashes; 5 failed tries per username (and 25 per address) lock sign-in with growing delays; unknown usernames take as long as wrong passwords |
