@@ -293,6 +293,17 @@ class ApiV1(unittest.TestCase):
         _, u = api.req("GET", "/api/v1/usage?days=7")
         self.assertGreater(sum(d["cost_usd"] for d in u["me"]["by_day"]), 0)
         self.assertNotIn("organisation", u)
+        # The organisation's own monthly limit (set by the operator) stops model calls.
+        self.vmax("org", "limits", "default", "--budget", "0")
+        try:
+            q2, conn2 = api.events(f"/api/v1/sessions/{s3['id']}/events")
+            api.req("POST", f"/api/v1/sessions/{s3['id']}/messages", {"text": "hello once more"})
+            _, seen = until(q2, lambda e: e[0] == "session/event" and e[1]["event"]["type"] == "agent_status"
+                            and e[1]["event"].get("status") == "idle")
+            conn2.close()
+            self.assertTrue(any("monthly limit" in json.dumps(e[1]) for e in seen), [e[0] for e in seen])
+        finally:
+            self.vmax("org", "limits", "default", "--budget", "none")
         # Remove from the list.
         self.assertEqual(api.req("DELETE", f"/api/v1/sessions/{sid}")[0], 200)
         self.assertEqual(api.req("DELETE", f"/api/v1/sessions/{sid}")[0], 404)

@@ -13,7 +13,7 @@ It is one command, `vmax server`, in the same `vmax` binary.
 |---|---|
 | Web app (`/app`) | The chat view from the VS Code extension, plus conversations, project folders and settings |
 | Accounts | Usernames and passwords (Argon2id). Admins invite people with one-time links; there is no open sign-up |
-| Sandbox per person | Each signed-in person gets their own `vmax serve` inside bubblewrap. It sees only their own `work` and `home` folders and a read-only system, never the server's data, other people's files or any API key |
+| Sandbox per person | Each signed-in person gets their own `vmax serve` inside bubblewrap, or in a container of their own with the Docker driver (see [Docker](docker.md)). It sees only their own `work` and `home` folders and a read-only system, never the server's data, other people's files or any API key |
 | Model gateway | Sandboxes reach models only through the server. It checks a per-sandbox token, adds the real key (the organisation's or the person's own), enforces budgets and the model allowlist, and records spend |
 | Admin page (`/admin`) | People, invites, roles, keys, budgets, permission modes, allowed models, the policy for every session, spend, running sessions, an activity log, and V-max Ops |
 

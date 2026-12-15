@@ -307,6 +307,31 @@ class Tenants(unittest.TestCase):
         self.assertEqual(self.boss.req("PATCH", f"/api/admin/users/{vic_id}", {"role": "member"})[0], 200)
         self.assertTrue(vic.req("GET", "/api/me")[1]["can_run"])
 
+    def test_operator_limits_on_an_organisation(self):
+        ben = self.invite(self.zed, "ben")
+        _, p = ben.req("POST", "/api/v1/projects", {"name": "ben-app"})
+        out = self.vmax("org", "limits", "beta", "--sandboxes", "1", "--budget", "25").stdout
+        self.assertIn("beta: sandboxes 1, monthly budget $25.00", out)
+        try:
+            # Its admins see the limits but can't change them.
+            _, pol = self.zed.req("GET", "/api/v1/policy")
+            self.assertEqual(pol["limits"], {"sandboxes": 1, "budget_usd": 25.0})
+            self.zed.req("PUT", "/api/v1/policy", {"limits": {"sandboxes": 99}, "limit_sandboxes": 99})
+            self.assertEqual(self.zed.req("GET", "/api/v1/policy")[1]["limits"]["sandboxes"], 1)
+            # One sandbox at a time for the organisation; other organisations are unaffected.
+            # (Without a sandbox these sessions can't open their folders, but the sandboxes start,
+            # which is what the limit counts.)
+            st, r = self.bea.req("POST", f"/api/v1/projects/{self.pb}/sessions", {})
+            self.assertNotEqual(st, 503, r)
+            st, r = ben.req("POST", f"/api/v1/projects/{p['id']}/sessions", {})
+            self.assertEqual(st, 503, r)
+            self.assertIn("limit of 1 running sessions", r["error"]["message"])
+            st, r = self.ana.req("POST", f"/api/v1/projects/{self.pa}/sessions", {})
+            self.assertNotEqual(st, 503, r)
+        finally:
+            self.vmax("org", "limits", "beta", "--sandboxes", "0", "--budget", "none")
+        self.assertIn("sandboxes unlimited, monthly budget unlimited", self.vmax("org", "limits", "beta").stdout)
+
     def test_operator_commands(self):
         out = self.vmax("org", "list").stdout
         self.assertRegex(out, r"default\s+My organisation")

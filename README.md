@@ -211,7 +211,17 @@ sudo -u vmax vmax server init --data /var/lib/vmax-server --public-url https://v
 sudo systemctl enable --now vmax-server     # packaging/server/vmax-server.service
 ```
 
-See [docs/server.md](docs/server.md) for installation, HTTPS, sizing and the security model.
+Or with a container per person and `docker compose` (sandboxes on an internal network, with no
+route to the internet but through the server):
+
+```bash
+export VMAX_DATA=/srv/vmax
+docker compose -f deploy/docker/compose.yaml run --rm server init --sandbox docker --admin you@example.com
+docker compose -f deploy/docker/compose.yaml up -d
+```
+
+See [docs/server.md](docs/server.md) for installation, HTTPS, sizing and the security model,
+[docs/docker.md](docs/docker.md) for Docker, and [docs/api.md](docs/api.md) for the API.
 
 **On AWS:** `deploy/aws` sets it all up with Terraform (CloudFront address, "Sign in with Google"
 through Cognito, an EC2 server that starts on demand and stops when idle, encrypted secrets,

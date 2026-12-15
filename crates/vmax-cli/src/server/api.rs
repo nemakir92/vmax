@@ -766,6 +766,7 @@ async fn create_project(State(st): St, headers: HeaderMap, Body(b): Body) -> R {
         return Err(E::conflict("you already have a project with that name"));
     }
     std::fs::create_dir_all(&d).map_err(|e| E::bad(e.to_string()))?;
+    st.runners.backend().adopt(&d);
     let p = st.db.ensure_project(&u.org, u.id, &name)?;
     st.db
         .log(&u.org, &u.username, "project-created", &name, c.via);
@@ -972,7 +973,10 @@ async fn start_session(
     if super::runner::is_link(&dir) {
         return Err(E::bad("that project folder is a link"));
     }
-    std::fs::create_dir_all(&dir).map_err(|e| E::bad(e.to_string()))?;
+    if !dir.exists() {
+        std::fs::create_dir_all(&dir).map_err(|e| E::bad(e.to_string()))?;
+        st.runners.backend().adopt(&dir);
+    }
     let r = runner_of(&st, &c).await?;
     let mut params = json!({"project": p.name});
     if let Some(m) = b["model"].as_str() {
@@ -1518,6 +1522,9 @@ async fn provider_key_delete(State(st): St, headers: HeaderMap, Path(provider): 
 fn policy_out(st: &AppState, c: &Caller) -> Result<Value, E> {
     let mut v = serde_json::to_value(st.runtime_settings(&c.user.org)).unwrap_or(json!({}));
     v["org_name"] = json!(st.db.org(&c.user.org)?.name);
+    let l = st.org_limits(&c.user.org);
+    // Set by the server operator; read-only here.
+    v["limits"] = json!({"sandboxes": l.sandboxes, "budget_usd": l.budget_usd});
     Ok(v)
 }
 

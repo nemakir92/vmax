@@ -3,6 +3,25 @@
 All notable changes. Versions follow [semantic versioning](https://semver.org); before 1.0, minor
 versions may change behaviour.
 
+## 0.23.0
+**V-max Server: Docker sandboxes, docker compose, the saas profile (Project K, step 4)**
+- A runner interface (`server/sandbox.rs`) with three backends: bubblewrap, Docker and none
+  (development). Kubernetes and microVMs plug into the same interface later.
+- The Docker driver (`sandbox.driver = "docker"`) runs each person in a container of their own:
+  all capabilities dropped, read-only root, no privilege escalation, memory, process and CPU
+  limits, only their two folders mounted, running as an ordinary account. Containers sit on an
+  internal network with traffic between them off, so they reach neither the internet nor each
+  other, only the server's gateway and proxies: the internet allowlist is enforced by the network.
+  The server creates that network, refuses an unsafe one, and removes containers a crash left.
+- Install with `docker compose` (`deploy/docker/compose.yaml`), optionally with Postgres. The
+  Release workflow publishes `ghcr.io/nemakir92/vmax-server` and `vmax-runner` images for amd64
+  and arm64. `vmax server init --sandbox docker` sets it up. See [docs/docker.md](docs/docker.md).
+- `"profile": "saas"`: requires Postgres, Docker sandboxes and https, and limits each
+  organisation to 5 running sandboxes unless set otherwise. `vmax server org limits <slug>
+  --sandboxes N --budget USD` sets limits an organisation's admins see but can't change.
+- Each organisation's policy file is its own (`runtime/policy-<org>.json`); before, one file was
+  rewritten by every organisation's sandbox start.
+
 ## 0.22.0
 **V-max Server: API v1 (Project K, step 3)**
 - `/api/v1`: projects, agent sessions (start, message, interrupt, approve), live events as

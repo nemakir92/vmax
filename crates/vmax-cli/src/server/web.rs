@@ -1438,6 +1438,7 @@ async fn create_project(State(st): St, headers: HeaderMap, Json(b): Json<Value>)
         return Err(bad("that project already exists"));
     }
     std::fs::create_dir_all(&d).map_err(|e| bad(e.to_string()))?;
+    st.runners.backend().adopt(&d);
     let p = st.db.ensure_project(&u.org, u.id, &name)?;
     Ok(Json(json!({"ok": true, "name": name, "id": p.id})))
 }
@@ -1794,8 +1795,10 @@ async fn admin_overview(State(st): St, headers: HeaderMap) -> ApiResult {
             })
         })
         .collect();
+    let limits = st.org_limits(&a.org);
     Ok(Json(json!({
         "org": st.db.org(&a.org)?,
+        "limits": {"sandboxes": limits.sandboxes, "budget_usd": limits.budget_usd},
         "users": users,
         "invites": st.db.invites(&a.org)?,
         "settings": rs,

@@ -107,6 +107,7 @@ nav:
   - Teams:
       - V-max Server: server.md
       - Server API: api.md
+      - Server with Docker: docker.md
       - V-max Server on AWS: aws.md
       - Administration: admin.md
       - V-max Ops: ops.md

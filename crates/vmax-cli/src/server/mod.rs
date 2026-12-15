@@ -20,6 +20,7 @@ pub mod gateway;
 pub mod git;
 pub mod keys;
 pub mod runner;
+pub mod sandbox;
 pub mod sso;
 mod web;
 
@@ -35,7 +36,8 @@ use vmax_core::config::{ProviderConfig, ProviderKind};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SandboxCfg {
-    /// "bwrap" (bubblewrap). "none" is for development and needs --allow-no-sandbox.
+    /// "bwrap" (bubblewrap on this machine) or "docker" (a container per person). "none" is for
+    /// development and needs --allow-no-sandbox.
     pub driver: String,
     /// Memory limit per person (MiB), applied when the server has a delegated cgroup.
     pub memory_mb: u64,
@@ -48,6 +50,51 @@ pub struct SandboxCfg {
     /// Server environment variables copied into sandboxes when set (proxy and CA settings).
     /// Never put secrets here: everything in a sandbox is readable by the agent.
     pub pass_env: Vec<String>,
+    /// CPU limit per person (cores; 0 = none). Docker only.
+    pub cpus: f64,
+    /// Settings of the Docker driver.
+    pub docker: DockerCfg,
+}
+
+/// The Docker driver: a container per person on an internal network.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockerCfg {
+    /// The image sandboxes run: V-max with git, ripgrep and common toolchains. An organisation
+    /// can use its own image built on it.
+    pub image: String,
+    /// The internal network sandboxes join. Created if missing; refused if it can reach the
+    /// internet or lets containers reach each other.
+    pub network: String,
+    /// The Docker CLI (Docker, or Podman with its Docker-compatible CLI).
+    pub cli: String,
+    /// "uid:gid" sandboxes run as (default: the server's own account, or 1000 if that is root).
+    pub user: Option<String>,
+    /// Where the data folder is for the Docker daemon, if the server sees it at another path
+    /// (when the server itself runs in a container).
+    pub host_data: Option<PathBuf>,
+    /// Mount this server's vmax binary instead of the image's (keeps both on one version when
+    /// the server runs on the host).
+    pub mount_binary: bool,
+    /// Size of each sandbox's /tmp (MiB).
+    pub tmp_mb: u64,
+}
+
+impl Default for DockerCfg {
+    fn default() -> Self {
+        DockerCfg {
+            image: format!(
+                "ghcr.io/nemakir92/vmax-runner:{}",
+                env!("CARGO_PKG_VERSION")
+            ),
+            network: "vmax-sandboxes".into(),
+            cli: "docker".into(),
+            user: None,
+            host_data: None,
+            mount_binary: false,
+            tmp_mb: 1024,
+        }
+    }
 }
 
 impl Default for SandboxCfg {
@@ -70,6 +117,8 @@ impl Default for SandboxCfg {
             ]
             .map(String::from)
             .to_vec(),
+            cpus: 0.0,
+            docker: DockerCfg::default(),
         }
     }
 }
@@ -110,6 +159,10 @@ pub struct ServerConfig {
     pub quota_command: Vec<String>,
     /// Disk limit per person (GB) passed to `quota_command`.
     pub disk_gb: u64,
+    /// "selfhost" (the default: an install of one company, or a few) or "saas" (a public service
+    /// hosting invited organisations: needs Postgres, Docker sandboxes and https, and limits each
+    /// organisation's sandboxes by default).
+    pub profile: String,
     /// Where accounts, keys and usage are kept: "sqlite" (a file in the data folder, the default)
     /// or a postgres:// URL. `VMAX_SERVER_DATABASE_URL` overrides it, so the password can stay
     /// out of this file.
@@ -168,6 +221,7 @@ impl Default for ServerConfig {
             quota_command: vec![],
             disk_gb: 20,
             database: None,
+            profile: "selfhost".into(),
         }
     }
 }
@@ -329,6 +383,7 @@ impl AppState {
                     default_model: &rs.default_model,
                     policy_json: &rs.policy,
                     max_runners: self.cfg.max_runners,
+                    org_max_runners: self.org_limits(&user.org).sandboxes.map(|n| n as usize),
                     git_hosts: &self.cfg.git_hosts,
                     egress_port: self.egress_on.then_some(self.cfg.egress_port),
                     quota: (&self.cfg.quota_command, self.cfg.disk_gb),
@@ -488,6 +543,12 @@ pub enum ServerCmd {
         /// Address to listen on
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: String,
+        /// Where sessions run: bwrap (bubblewrap on this machine) or docker (a container per person)
+        #[arg(long, default_value = "bwrap", value_parser = ["bwrap", "docker"])]
+        sandbox: String,
+        /// selfhost (one company) or saas (a public service for invited organisations)
+        #[arg(long, default_value = "selfhost", value_parser = ["selfhost", "saas"])]
+        profile: String,
     },
     /// Run the server
     Start {
@@ -549,6 +610,16 @@ pub enum ServerCmd {
 pub enum OrgCmd {
     /// List the organisations
     List,
+    /// Set an organisation's limits, which its admins can't change. Without options: show them
+    Limits {
+        slug: String,
+        /// Sandboxes it may run at once (0 = no limit)
+        #[arg(long)]
+        sandboxes: Option<u64>,
+        /// Monthly spend on its own keys at the organisation level, in USD ("none" = no limit)
+        #[arg(long)]
+        budget: Option<String>,
+    },
     /// Create an organisation and a sign-up link for its first admin (who becomes its owner)
     Create {
         /// Short name used in commands: lowercase letters, digits and -
@@ -560,6 +631,69 @@ pub enum OrgCmd {
         #[arg(long)]
         admin: String,
     },
+}
+
+/// Sandboxes an organisation may run at once in the saas profile unless the operator set another
+/// limit.
+pub const SAAS_DEFAULT_SANDBOXES: u64 = 5;
+
+/// Limits the server operator sets on an organisation (`vmax server org limits`); its admins
+/// can't change them. None = no limit.
+pub struct OrgLimits {
+    pub sandboxes: Option<u64>,
+    pub budget_usd: Option<f64>,
+}
+
+impl AppState {
+    pub fn org_limits(&self, org: &db::OrgScope) -> OrgLimits {
+        org_limits(&*self.db, &self.cfg, org)
+    }
+}
+
+pub fn org_limits(db: &db::Db, cfg: &ServerConfig, org: &db::OrgScope) -> OrgLimits {
+    let sandboxes = match db.setting(org, "limit_sandboxes") {
+        Some(Value::Number(n)) => n.as_u64().filter(|n| *n > 0),
+        Some(_) => None,
+        None if cfg.profile == "saas" => Some(SAAS_DEFAULT_SANDBOXES),
+        None => None,
+    };
+    let budget_usd = db
+        .setting(org, "limit_budget_usd")
+        .and_then(|v| v.as_f64())
+        .filter(|b| *b >= 0.0);
+    OrgLimits {
+        sandboxes,
+        budget_usd,
+    }
+}
+
+/// What the saas profile requires, checked at start-up.
+pub fn check_profile(
+    cfg: &ServerConfig,
+    database_url: Option<&str>,
+    allow_no_sandbox: bool,
+) -> Result<()> {
+    match cfg.profile.as_str() {
+        "selfhost" => Ok(()),
+        "saas" => {
+            if database_url.is_none() {
+                bail!(
+                    "the saas profile needs Postgres: set \"database\" or VMAX_SERVER_DATABASE_URL"
+                );
+            }
+            if cfg.sandbox.driver != "docker" {
+                bail!("the saas profile needs the docker sandbox driver (a container per person on an internal network)");
+            }
+            if allow_no_sandbox {
+                bail!("--allow-no-sandbox isn't allowed in the saas profile");
+            }
+            if !cfg.base_url().starts_with("https://") {
+                bail!("the saas profile needs an https public_url");
+            }
+            Ok(())
+        }
+        p => bail!("unknown profile '{p}' (use selfhost or saas)"),
+    }
 }
 
 /// The organisation a command works on: `--org <slug>`, or the server's first.
@@ -588,6 +722,8 @@ pub async fn run(cmd: ServerCmd, data: PathBuf) -> Result<i32> {
             admin,
             public_url,
             listen,
+            sandbox,
+            profile,
         } => {
             std::fs::create_dir_all(&data)
                 .with_context(|| format!("creating {}", data.display()))?;
@@ -603,6 +739,7 @@ pub async fn run(cmd: ServerCmd, data: PathBuf) -> Result<i32> {
             } else {
                 let mut c = ServerConfig {
                     listen,
+                    profile,
                     ..Default::default()
                 };
                 if let Some(u) = public_url {
@@ -613,6 +750,7 @@ pub async fn run(cmd: ServerCmd, data: PathBuf) -> Result<i32> {
                     c.trust_proxy = u.starts_with("https://");
                     c.public_url = Some(u);
                 }
+                c.sandbox.driver = sandbox;
                 crypto::write_private(&cfg_path, serde_json::to_string_pretty(&c)?.as_bytes())?;
                 println!("wrote {}", cfg_path.display());
                 c
@@ -774,6 +912,7 @@ pub async fn run(cmd: ServerCmd, data: PathBuf) -> Result<i32> {
                 }
             );
             println!("organisation: {} ({})", o.name, o.slug);
+            println!("profile: {}", cfg.profile);
             println!("address: {} (public: {})", cfg.listen, cfg.base_url());
             println!("sandbox: {}", cfg.sandbox.driver);
             let keys: Vec<String> = db
@@ -817,6 +956,43 @@ pub async fn run(cmd: ServerCmd, data: PathBuf) -> Result<i32> {
             }
             Ok(0)
         }
+        ServerCmd::Org(OrgCmd::Limits {
+            slug,
+            sandboxes,
+            budget,
+        }) => {
+            let cfg = ServerConfig::load(&data)?;
+            let db = open_db(&data)?;
+            let org = pick_org(&*db, &Some(slug.clone()))?;
+            if let Some(n) = sandboxes {
+                db.set_setting(&org, "limit_sandboxes", &json!(n))?;
+                db.log(&org, "cli", "limit-changed", "sandboxes", &n.to_string());
+            }
+            if let Some(b) = budget {
+                let v = if b == "none" {
+                    Value::Null
+                } else {
+                    json!(b
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|x| *x >= 0.0 && x.is_finite())
+                        .ok_or_else(|| anyhow!("--budget takes a number of dollars or none"))?)
+                };
+                db.set_setting(&org, "limit_budget_usd", &v)?;
+                db.log(&org, "cli", "limit-changed", "budget", &b);
+            }
+            let l = org_limits(&*db, &cfg, &org);
+            println!(
+                "{slug}: sandboxes {}, monthly budget {}",
+                l.sandboxes
+                    .map(|n| n.to_string())
+                    .unwrap_or("unlimited".into()),
+                l.budget_usd
+                    .map(|b| format!("${b:.2}"))
+                    .unwrap_or("unlimited".into())
+            );
+            Ok(0)
+        }
         ServerCmd::Org(OrgCmd::Create { slug, name, admin }) => {
             let cfg = ServerConfig::load(&data)?;
             let db = open_db(&data)?;
@@ -848,15 +1024,18 @@ pub async fn run(cmd: ServerCmd, data: PathBuf) -> Result<i32> {
 }
 
 async fn start(data: PathBuf, allow_no_sandbox: bool, allow_root: bool) -> Result<i32> {
+    let cfg = ServerConfig::load(&data)?;
     // SAFETY: geteuid has no preconditions.
+    // Docker sandboxes run as their own account whatever the server runs as (in a container, the
+    // server is often root to reach the Docker socket); the others run as the server's account.
     #[cfg(unix)]
-    if unsafe { libc::geteuid() } == 0 && !allow_root {
+    if unsafe { libc::geteuid() } == 0 && !allow_root && cfg.sandbox.driver != "docker" {
         bail!(
             "don't run V-max Server as root: everyone's sandbox would run as root too and could read \
-             root-only files. Create a system user (see docs/server.md) or pass --allow-root"
+             root-only files. Create a system user (see docs/server.md), use the docker sandbox \
+             driver, or pass --allow-root"
         );
     }
-    let cfg = ServerConfig::load(&data)?;
     if let Some(s) = &cfg.sso {
         s.check()?;
         if !sso::secure_url(&cfg.base_url()) {
@@ -876,35 +1055,22 @@ async fn start(data: PathBuf, allow_no_sandbox: bool, allow_root: bool) -> Resul
             );
         }
     }
-    match cfg.sandbox.driver.as_str() {
-        "none" if !allow_no_sandbox => bail!(
-            "sandbox.driver is \"none\": every person could read every other person's files. \
-             Use \"bwrap\", or pass --allow-no-sandbox for a single-user test"
-        ),
-        "none" => eprintln!("warning: running WITHOUT a sandbox (development only)"),
-        "bwrap" => {
-            let ok = std::process::Command::new("bwrap")
-                .args([
-                    "--ro-bind",
-                    "/",
-                    "/",
-                    "--unshare-pid",
-                    "--dev",
-                    "/dev",
-                    "--proc",
-                    "/proc",
-                    "true",
-                ])
-                .stderr(std::process::Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if !ok {
-                bail!("bubblewrap doesn't work on this machine (install it with `apt install bubblewrap`; on Ubuntu 24.04 see docs/server.md about user namespaces)");
-            }
+    check_profile(
+        &cfg,
+        db::database_url(cfg.database.as_deref()).as_deref(),
+        allow_no_sandbox,
+    )?;
+    if cfg.sandbox.driver == "none" {
+        if !allow_no_sandbox {
+            bail!(
+                "sandbox.driver is \"none\": every person could read every other person's files. \
+                 Use \"bwrap\" or \"docker\", or pass --allow-no-sandbox for a single-user test"
+            );
         }
-        d => bail!("unknown sandbox driver '{d}'"),
+        eprintln!("warning: running WITHOUT a sandbox (development only)");
     }
+    let backend: Arc<dyn sandbox::RunnerBackend> = sandbox::backend(&cfg.sandbox, &data)?.into();
+    backend.check()?;
     let vmax_bin = match &cfg.vmax_binary {
         Some(b) => b.clone(),
         None => std::env::current_exe()?,
@@ -928,13 +1094,33 @@ async fn start(data: PathBuf, allow_no_sandbox: bool, allow_root: bool) -> Resul
     let listener = tokio::net::TcpListener::bind(&cfg.listen)
         .await
         .with_context(|| format!("listening on {}", cfg.listen))?;
+    // Where sandboxes reach the server: this machine, or (Docker) the sandbox network's gateway
+    // address, where the server then also listens.
+    let sandbox_host = backend.server_host();
+    let sandbox_listener = match &sandbox_host {
+        Some(h) => {
+            let port = listener.local_addr()?.port();
+            let covered = listener.local_addr()?.ip().is_unspecified();
+            if covered {
+                None
+            } else {
+                Some(
+                    tokio::net::TcpListener::bind((h.as_str(), port))
+                        .await
+                        .with_context(|| format!("listening for sandboxes on {h}:{port}"))?,
+                )
+            }
+        }
+        None => None,
+    };
+    let egress_ip = sandbox_host.clone().unwrap_or_else(|| "127.0.0.1".into());
     let egress_listener = if cfg.egress_port > 0 {
         Some(
-            tokio::net::TcpListener::bind(("127.0.0.1", cfg.egress_port))
+            tokio::net::TcpListener::bind((egress_ip.as_str(), cfg.egress_port))
                 .await
                 .with_context(|| {
                     format!(
-                        "starting the internet-allowlist proxy on 127.0.0.1:{}",
+                        "starting the internet-allowlist proxy on {egress_ip}:{}",
                         cfg.egress_port
                     )
                 })?,
@@ -953,7 +1139,9 @@ async fn start(data: PathBuf, allow_no_sandbox: bool, allow_root: bool) -> Resul
         None => None,
     };
     let addr = listener.local_addr()?;
-    let gw_ip = if addr.ip().is_unspecified() {
+    let gw_ip = if let Some(h) = &sandbox_host {
+        h.clone()
+    } else if addr.ip().is_unspecified() {
         "127.0.0.1".to_string()
     } else if addr.is_ipv6() {
         format!("[{}]", addr.ip())
@@ -967,7 +1155,14 @@ async fn start(data: PathBuf, allow_no_sandbox: bool, allow_root: bool) -> Resul
         .unwrap_or(false);
     let st = Arc::new(AppState {
         gateway_base: format!("http://{gw_ip}:{}", addr.port()),
-        runners: Arc::new(runner::Runners::new(cgroup.clone())),
+        runners: Arc::new(runner::Runners::new(
+            if backend.host_cgroup() {
+                cgroup.clone()
+            } else {
+                None
+            },
+            backend.clone(),
+        )),
         client: vmax_core::net::client_builder()?
             .timeout(std::time::Duration::from_secs(900))
             .build()?,
@@ -989,7 +1184,7 @@ async fn start(data: PathBuf, allow_no_sandbox: bool, allow_root: bool) -> Resul
         vault,
         vmax_bin,
     });
-    if !st.cgroups {
+    if !st.cgroups && backend.host_cgroup() {
         eprintln!("note: no delegated cgroup, so per-person memory and process limits are off (run under systemd with Delegate=yes; see docs/server.md)");
     }
     let idle = (st.cfg.sandbox.idle_minutes.max(1) * 60) as i64;
@@ -1047,6 +1242,16 @@ async fn start(data: PathBuf, allow_no_sandbox: bool, allow_root: bool) -> Resul
         st.cfg.base_url()
     );
     let app = web::router(st.clone());
+    if let Some(l) = sandbox_listener {
+        let a = app
+            .clone()
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(l, a).await {
+                eprintln!("vmax server: the listener for sandboxes stopped: {e}");
+            }
+        });
+    }
     notify_ready();
     let stopping = st.runners.clone();
     axum::serve(
@@ -1073,4 +1278,41 @@ async fn start(data: PathBuf, allow_no_sandbox: bool, allow_root: bool) -> Resul
     })
     .await?;
     Ok(0)
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn saas_profile_requirements() {
+        let mut c = ServerConfig {
+            profile: "saas".into(),
+            public_url: Some("https://vmax.example.com".into()),
+            ..Default::default()
+        };
+        c.sandbox.driver = "docker".into();
+        let pg = Some("postgres://db/vmax");
+        assert!(check_profile(&c, pg, false).is_ok());
+        assert!(check_profile(&c, None, false)
+            .unwrap_err()
+            .to_string()
+            .contains("Postgres"));
+        assert!(check_profile(&c, pg, true).is_err());
+        c.public_url = Some("http://vmax.example.com".into());
+        assert!(check_profile(&c, pg, false)
+            .unwrap_err()
+            .to_string()
+            .contains("https"));
+        c.public_url = Some("https://vmax.example.com".into());
+        c.sandbox.driver = "bwrap".into();
+        assert!(check_profile(&c, pg, false)
+            .unwrap_err()
+            .to_string()
+            .contains("docker"));
+        c.profile = "selfhost".into();
+        assert!(check_profile(&c, None, true).is_ok());
+        c.profile = "cloud".into();
+        assert!(check_profile(&c, None, false).is_err());
+    }
 }

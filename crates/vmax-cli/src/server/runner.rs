@@ -26,6 +26,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 use super::db::{now, Db, OrgScope};
+use super::sandbox::{RunnerBackend, SandboxSpec};
 use super::{crypto, SandboxCfg};
 
 pub type ConnTx = mpsc::UnboundedSender<Value>;
@@ -412,6 +413,7 @@ pub struct Runners {
     tokens: Mutex<HashMap<String, (OrgScope, i64)>>,
     starting: tokio::sync::Mutex<()>,
     cgroup: Option<PathBuf>,
+    backend: Arc<dyn RunnerBackend>,
 }
 
 /// What a runner needs from the server to start.
@@ -424,6 +426,8 @@ pub struct Launch<'a> {
     pub default_model: &'a str,
     pub policy_json: &'a Value,
     pub max_runners: usize,
+    /// Most sandboxes one organisation may run at once (its limit), if any.
+    pub org_max_runners: Option<usize>,
     pub git_hosts: &'a [super::git::GitHost],
     /// Port of the internet-allowlist proxy, when it is on.
     pub egress_port: Option<u16>,
@@ -434,18 +438,24 @@ pub struct Launch<'a> {
 }
 
 impl Runners {
-    pub fn new(cgroup: Option<PathBuf>) -> Runners {
+    pub fn new(cgroup: Option<PathBuf>, backend: Arc<dyn RunnerBackend>) -> Runners {
         Runners {
             map: Mutex::default(),
             tokens: Mutex::default(),
             starting: tokio::sync::Mutex::new(()),
             cgroup,
+            backend,
         }
     }
 
     /// The organisation and person a sandbox's gateway token belongs to.
     pub fn user_for_token(&self, hash: &str) -> Option<(OrgScope, i64)> {
         self.tokens.lock().unwrap().get(hash).cloned()
+    }
+
+    /// Where sandboxes run.
+    pub fn backend(&self) -> &Arc<dyn RunnerBackend> {
+        &self.backend
     }
 
     pub fn get(&self, user: i64) -> Option<Arc<Runner>> {
@@ -514,6 +524,15 @@ impl Runners {
                 l.max_runners
             );
         }
+        if let Some(max) = l.org_max_runners {
+            let n = self.all().iter().filter(|r| &r.org == org).count();
+            if n >= max {
+                bail!(
+                    "your organisation is at its limit of {max} running sessions; try again when someone \
+                     has finished, or ask your administrator"
+                );
+            }
+        }
         let dirs = user_dirs(l.data, user);
         std::fs::create_dir_all(&dirs.work)?;
         std::fs::create_dir_all(&dirs.home)?;
@@ -523,7 +542,12 @@ impl Runners {
             l.providers.clone(),
             l.default_model,
         )?;
-        let policy_file = l.data.join("policy.json");
+        // Each organisation's policy in its own file.
+        std::fs::create_dir_all(l.data.join("runtime"))?;
+        let policy_file = l
+            .data
+            .join("runtime")
+            .join(format!("policy-{}.json", org.id()));
         crypto::write_private(
             &policy_file,
             serde_json::to_string_pretty(l.policy_json)?.as_bytes(),
@@ -566,21 +590,26 @@ impl Runners {
             )
             .as_bytes(),
         )?;
-        let mut cmd = sandbox_command(
-            l.sandbox,
-            l.vmax_bin,
-            &dirs,
-            &policy_file,
-            &gitconfig,
+        self.backend.prepare(&dirs, &[&policy_file, &gitconfig])?;
+        let (mut cmd, sandbox_name) = self.backend.command(&SandboxSpec {
+            org,
+            user,
             username,
-            &token,
-            l.gateway_base,
-            l.egress_port,
-        )?;
-        let cg = self
-            .cgroup
-            .as_ref()
-            .and_then(|base| user_cgroup(base, user, l.sandbox).ok());
+            dirs: &dirs,
+            vmax_bin: l.vmax_bin,
+            policy: &policy_file,
+            gitconfig: &gitconfig,
+            token: &token,
+            gateway_base: l.gateway_base,
+            egress_port: l.egress_port,
+        })?;
+        let cg = if self.backend.host_cgroup() {
+            self.cgroup
+                .as_ref()
+                .and_then(|base| user_cgroup(base, user, l.sandbox).ok())
+        } else {
+            None
+        };
         #[cfg(unix)]
         {
             let cg_procs = cg.as_ref().and_then(|p| {
@@ -617,7 +646,7 @@ impl Runners {
             .kill_on_drop(true);
         let mut child = cmd
             .spawn()
-            .context("starting the sandbox (is bubblewrap installed?)")?;
+            .with_context(|| format!("starting the sandbox ({})", self.backend.name()))?;
         let pid = child.id();
         let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
@@ -665,6 +694,11 @@ impl Runners {
                 _ = kill_rx => { let _ = child.kill().await; "stopped".into() }
             };
             r3.alive.store(false, Ordering::SeqCst);
+            {
+                let b = me.backend.clone();
+                let name = sandbox_name.clone();
+                let _ = tokio::task::spawn_blocking(move || b.stop(&name)).await;
+            }
             me.tokens.lock().unwrap().remove(&r3.token_hash);
             {
                 let mut m = me.map.lock().unwrap();
@@ -713,201 +747,6 @@ fn rotate_log(p: &Path) {
         .unwrap_or(false)
     {
         let _ = std::fs::rename(p, p.with_extension("log.1"));
-    }
-}
-
-/// The bubblewrap command line for one user.
-#[allow(clippy::too_many_arguments)]
-pub fn sandbox_command(
-    sb: &SandboxCfg,
-    vmax_bin: &Path,
-    dirs: &UserDirs,
-    policy: &Path,
-    gitconfig: &Path,
-    username: &str,
-    token: &str,
-    gateway_base: &str,
-    egress_port: Option<u16>,
-) -> Result<tokio::process::Command> {
-    let mut envs: Vec<(&str, String)> = vec![
-        ("HOME", "/home/vmax".into()),
-        ("VMAX_HOME", "/home/vmax/.vmax".into()),
-        ("USER", username.into()),
-        ("LOGNAME", username.into()),
-        (
-            "PATH",
-            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
-        ),
-        ("LANG", "C.UTF-8".into()),
-        ("TERM", "xterm-256color".into()),
-        ("VMAX_SURFACE", "web".into()),
-        ("VMAX_GATEWAY_TOKEN", token.into()),
-        ("VMAX_GATEWAY", gateway_base.into()),
-        ("VMAX_NO_KEYCHAIN", "1".into()),
-        ("VMAX_MANAGED_SETTINGS", "/opt/vmax/policy.json".into()),
-        ("GIT_CONFIG_SYSTEM", "/opt/vmax/gitconfig".into()),
-    ];
-    if let Some(port) = egress_port {
-        // Everything https goes through the allowlist proxy, which knows whose session it is.
-        let proxy = format!("http://vmax:{token}@127.0.0.1:{port}");
-        for k in [
-            "HTTPS_PROXY",
-            "https_proxy",
-            "HTTP_PROXY",
-            "http_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-        ] {
-            envs.push((k, proxy.clone()));
-        }
-        for k in ["NO_PROXY", "no_proxy"] {
-            envs.push((k, "127.0.0.1,localhost".into()));
-        }
-    }
-    // Certificate files named by these must be visible inside: they are mounted read-only.
-    let mut cert_files: Vec<String> = vec![];
-    for k in &sb.pass_env {
-        if let Ok(v) = std::env::var(k) {
-            if v.is_empty() || envs.iter().any(|(e, _)| e == k) {
-                continue;
-            }
-            if matches!(k.as_str(), "VMAX_CA_BUNDLE" | "SSL_CERT_FILE") {
-                let p = Path::new(&v);
-                if !p.is_absolute() || !p.is_file() {
-                    continue;
-                }
-                if !p.starts_with("/usr") && !p.starts_with("/etc") && !cert_files.contains(&v) {
-                    cert_files.push(v.clone());
-                }
-            }
-            envs.push((k.as_str(), v));
-        }
-    }
-    // The gateway is local: never send it through a proxy.
-    if envs
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("https_proxy") || k.eq_ignore_ascii_case("http_proxy"))
-    {
-        for k in ["NO_PROXY", "no_proxy"] {
-            match envs.iter_mut().find(|(e, _)| *e == k) {
-                Some((_, v)) => v.push_str(",127.0.0.1,localhost"),
-                None => envs.push((k, "127.0.0.1,localhost".into())),
-            }
-        }
-    }
-    match sb.driver.as_str() {
-        "bwrap" => {
-            let bwrap = ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"]
-                .iter()
-                .find(|p| Path::new(p).exists())
-                .ok_or_else(|| {
-                    anyhow!(
-                        "bubblewrap (bwrap) is not installed; install it (apt install bubblewrap)"
-                    )
-                })?;
-            let mut a: Vec<String> = vec![
-                "--die-with-parent".into(),
-                "--new-session".into(),
-                "--unshare-user-try".into(),
-                "--unshare-pid".into(),
-                "--unshare-ipc".into(),
-                "--unshare-uts".into(),
-                "--unshare-cgroup-try".into(),
-                "--hostname".into(),
-                "vmax".into(),
-                "--cap-drop".into(),
-                "ALL".into(),
-            ];
-            let ro = |a: &mut Vec<String>, src: &str, dst: &str| {
-                a.extend(["--ro-bind".into(), src.into(), dst.into()]);
-            };
-            for d in ["/usr", "/etc"] {
-                if Path::new(d).is_dir() {
-                    ro(&mut a, d, d);
-                }
-            }
-            // Merged-/usr systems have these as links; older ones as directories.
-            for d in ["/bin", "/sbin", "/lib", "/lib64", "/lib32"] {
-                let p = Path::new(d);
-                if let Ok(t) = std::fs::read_link(p) {
-                    a.extend([
-                        "--symlink".into(),
-                        t.to_string_lossy().to_string(),
-                        d.into(),
-                    ]);
-                } else if p.is_dir() {
-                    ro(&mut a, d, d);
-                }
-            }
-            for extra in &sb.extra_ro_binds {
-                if extra.exists() {
-                    let s = extra.to_string_lossy().to_string();
-                    ro(&mut a, &s, &s);
-                }
-            }
-            for f in &cert_files {
-                ro(&mut a, f, f);
-            }
-            ro(&mut a, &vmax_bin.to_string_lossy(), "/opt/vmax/vmax");
-            ro(&mut a, &policy.to_string_lossy(), "/opt/vmax/policy.json");
-            ro(&mut a, &gitconfig.to_string_lossy(), "/opt/vmax/gitconfig");
-            a.extend([
-                "--bind".into(),
-                dirs.work.to_string_lossy().to_string(),
-                "/work".into(),
-                "--bind".into(),
-                dirs.home.to_string_lossy().to_string(),
-                "/home/vmax".into(),
-                "--tmpfs".into(),
-                "/tmp".into(),
-                "--tmpfs".into(),
-                "/var/tmp".into(),
-                "--dev".into(),
-                "/dev".into(),
-                "--proc".into(),
-                "/proc".into(),
-            ]);
-            // DNS on systemd-resolved systems lives under /run.
-            for f in ["/run/systemd/resolve", "/run/resolvconf"] {
-                if Path::new(f).is_dir() {
-                    ro(&mut a, f, f);
-                }
-            }
-            a.extend([
-                "--chdir".into(),
-                "/work".into(),
-                "--".into(),
-                "/opt/vmax/vmax".into(),
-                "serve".into(),
-                "--stdio".into(),
-            ]);
-            // The environment (with the gateway token) is inherited through bwrap rather than
-            // put on its command line, which any local user could read with `ps`.
-            let mut c = tokio::process::Command::new(bwrap);
-            c.args(a)
-                .env_clear()
-                .envs(envs.iter().map(|(k, v)| (*k, v.as_str())));
-            Ok(c)
-        }
-        "none" => {
-            // For development only: no isolation. `vmax server start` refuses it unless asked.
-            let mut c = tokio::process::Command::new(vmax_bin);
-            c.args(["serve", "--stdio"])
-                .env_clear()
-                .current_dir(&dirs.work);
-            for (k, v) in &envs {
-                let v = match *k {
-                    "HOME" => dirs.home.to_string_lossy().to_string(),
-                    "VMAX_HOME" => dirs.home.join(".vmax").to_string_lossy().to_string(),
-                    "VMAX_MANAGED_SETTINGS" => policy.to_string_lossy().to_string(),
-                    "GIT_CONFIG_SYSTEM" => gitconfig.to_string_lossy().to_string(),
-                    _ => v.clone(),
-                };
-                c.env(k, v);
-            }
-            Ok(c)
-        }
-        d => bail!("unknown sandbox driver '{d}' (use bwrap)"),
     }
 }
 

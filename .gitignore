@@ -9,3 +9,6 @@ book/
 # website build (python3 web/build.py)
 /_site/
 /build/
+
+# Release binaries copied in for the Docker image builds
+deploy/docker/bin/

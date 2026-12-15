@@ -59,6 +59,64 @@ jobs:
             dist/*.tar.gz
             dist/*.sha256
 
+  images:
+    # Docker images for `docker compose` and the Docker sandbox driver (docs/docker.md), built
+    # from the release binaries for amd64 and arm64.
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: dist, merge-multiple: true, pattern: "vmax-*-linux-musl" }
+      - name: Binaries per architecture
+        run: |
+          for a in x86_64:amd64 aarch64:arm64; do
+            t=${a%%:*}; d=${a##*:}
+            tar -xzf dist/vmax-$t-unknown-linux-musl.tar.gz -C dist
+            mkdir -p deploy/docker/bin/$d
+            install -m 0755 dist/vmax-$t-unknown-linux-musl/vmax deploy/docker/bin/$d/vmax
+          done
+      - name: Tags
+        id: tags
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          o=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}
+          echo "runner=$o/vmax-runner:$v,$o/vmax-runner:latest" >> "$GITHUB_OUTPUT"
+          echo "server=$o/vmax-server:$v,$o/vmax-server:latest" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Runner image
+        uses: docker/build-push-action@v6
+        with:
+          context: deploy/docker
+          file: deploy/docker/runner.Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: true
+          sbom: true
+          tags: ${{ steps.tags.outputs.runner }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+      - name: Server image
+        uses: docker/build-push-action@v6
+        with:
+          context: deploy/docker
+          file: deploy/docker/server.Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: true
+          sbom: true
+          tags: ${{ steps.tags.outputs.server }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
   release:
     needs: build
     runs-on: ubuntu-latest

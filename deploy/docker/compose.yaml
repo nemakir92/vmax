@@ -1,0 +1,46 @@
+# V-max Server with a container per person: see docs/docker.md.
+#
+#   export VMAX_DATA=/srv/vmax                                   # the data folder on this host
+#   docker compose run --rm server init --sandbox docker --admin you@example.com
+#   docker compose up -d
+#
+# With Postgres instead of SQLite (in .env: POSTGRES_PASSWORD and VMAX_DB_PASSWORD):
+#   VMAX_DATABASE_URL=postgres://vmax_app:$VMAX_DB_PASSWORD@127.0.0.1:5432/vmax \
+#     docker compose --profile postgres up -d
+name: vmax
+services:
+  server:
+    image: ghcr.io/nemakir92/vmax-server:${VMAX_VERSION:-latest}
+    restart: unless-stopped
+    # The server shares this host's network. Sandboxes sit on an internal network (made by the
+    # server: no route to the internet, no traffic between sandboxes) and reach only the server,
+    # at that network's gateway address.
+    network_mode: host
+    volumes:
+      # To start sandboxes as sibling containers. Only the server has it, never a sandbox.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # The same path inside as on the host, so the sandboxes' folders can be mounted.
+      - ${VMAX_DATA:-/srv/vmax}:${VMAX_DATA:-/srv/vmax}
+    environment:
+      VMAX_SERVER_DATA: ${VMAX_DATA:-/srv/vmax}
+      VMAX_SERVER_DATABASE_URL: ${VMAX_DATABASE_URL:-}
+    command: ["start"]
+
+  postgres:
+    profiles: ["postgres"]
+    image: postgres:16-alpine
+    restart: unless-stopped
+    ports: ["127.0.0.1:5432:5432"]
+    environment:
+      POSTGRES_USER: postgres
+      # Required with this profile (set them in .env); Postgres and the script below refuse to
+      # start without them.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      VMAX_DB_PASSWORD: ${VMAX_DB_PASSWORD:-}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # An ordinary role for V-max, so row-level security applies to it.
+      - ./postgres-init.sh:/docker-entrypoint-initdb.d/vmax.sh:ro
+
+volumes:
+  pgdata: {}

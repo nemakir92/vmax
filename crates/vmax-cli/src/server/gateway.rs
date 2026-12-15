@@ -227,6 +227,22 @@ pub async fn handle(
         return error(StatusCode::FORBIDDEN, &msg);
     }
     if owner == 0 {
+        // The organisation's own monthly limit (set by the server operator).
+        if let Some(cap) = st.org_limits(&user.org).budget_usd {
+            let spent: f64 = st
+                .db
+                .spend_by_user(&user.org, super::db::month_start())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|r| r["org_cost_usd"].as_f64())
+                .sum();
+            if spent >= cap {
+                return error(
+                    StatusCode::FORBIDDEN,
+                    &format!("your organisation's monthly limit of ${cap:.2} is used up; ask your administrator"),
+                );
+            }
+        }
         if let Some(limit) = user.budget_usd.or(rs.default_budget_usd) {
             let spent = st
                 .db
