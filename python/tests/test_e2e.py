@@ -420,6 +420,95 @@ class E2E(unittest.TestCase):
         self.assertTrue(self.denials(ev))
         self.assertFalse(os.path.exists(os.path.join(self.repo, "b.png")))
 
+    def test_review_posts_github_review(self):
+        import hashlib
+        g = lambda *a: subprocess.run(["git", "-C", self.repo, *a], check=True, capture_output=True, text=True).stdout
+        g("branch", "-M", "main")
+        g("checkout", "-q", "-b", "feature")
+        self.write("calc.py", "def add(a, b):\n    return a + b\n\n\ndef div(a, b):\n    return a / b\n")
+        g("commit", "-qam", "add div")
+        head = g("rev-parse", "HEAD").strip()
+        answer = {"summary": "Fixes add and adds div.", "findings": [
+            {"file": "calc.py", "line": 6, "severity": "high", "title": "Division by zero",
+             "body": "div(1, 0) raises ZeroDivisionError.", "suggestion": "Check b first."},
+            {"file": "test_calc.py", "line": 1, "severity": "low", "title": "No test for div",
+             "body": "div is untested."}]}
+        script = os.path.join(self.tmp, "r.json")
+        with open(script, "w") as f:
+            json.dump([[{"text": "```json\n" + json.dumps(answer) + "\n```"}]], f)
+        fp = hashlib.sha256(b"calc.py|division by zero").hexdigest()[:12]
+        posted, existing = [], []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def reply(self, code, obj):
+                body = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                assert self.headers["Authorization"] == "Bearer ghs_test"
+                self.reply(200, existing if self.path.startswith("/repos/o/r/pulls/7/comments") else [])
+
+            def do_POST(self):
+                assert self.headers["Authorization"] == "Bearer ghs_test"
+                posted.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                self.reply(200, {"html_url": "https://github.com/o/r/pull/7#review-1"})
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        event = os.path.join(self.tmp, "event.json")
+        with open(event, "w") as f:
+            json.dump({"pull_request": {"number": 7, "head": {"sha": head}}}, f)
+        env = {**os.environ, "VMAX_HOME": self.home, "VMAX_MOCK_SCRIPT": script, "VMAX_NO_KEYCHAIN": "1",
+               "GITHUB_TOKEN": "ghs_test", "GITHUB_REPOSITORY": "o/r", "GITHUB_EVENT_PATH": event,
+               "GITHUB_API_URL": "http://127.0.0.1:%d" % srv.server_address[1],
+               "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
+        rec = os.path.join(self.tmp, "rec.jsonl")
+
+        def review(*extra):
+            return subprocess.run([BIN, "-m", "mock/m", "review", "--base", "main", *extra], cwd=self.repo,
+                                  env={**env, "VMAX_MOCK_RECORD": rec}, capture_output=True, text=True,
+                                  stdin=subprocess.DEVNULL, timeout=120)
+        try:
+            p = review("--github", "--fail-on", "high")
+            self.assertEqual(p.returncode, 1, p.stderr)  # a high finding fails the check
+            self.assertIn("[High] calc.py:6  Division by zero", p.stdout)
+            path, body = posted[-1]
+            self.assertEqual(path, "/repos/o/r/pulls/7/reviews")
+            self.assertEqual(body["commit_id"], head)
+            self.assertEqual(body["event"], "COMMENT")
+            self.assertEqual([(c["path"], c["line"], c["side"]) for c in body["comments"]], [("calc.py", 6, "RIGHT")])
+            self.assertIn("vmax-finding:" + fp, body["comments"][0]["body"])
+            self.assertIn("Outside the changed lines", body["body"])
+            self.assertIn("test_calc.py:1", body["body"])
+            with open(rec) as f:
+                self.assertNotIn("ghs_test", f.read())
+            # A re-run does not repeat a finding that is already on the pull request.
+            existing.append({"body": "**High: Division by zero**\n\n<!-- vmax-finding:%s -->" % fp})
+            p = review("--github")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            _, body = posted[-1]
+            self.assertEqual(body["comments"], [])
+            self.assertIn("already reported", body["body"])
+            # Locally: JSON, nothing posted.
+            n = len(posted)
+            p = review("--json")
+            j = json.loads(p.stdout)
+            self.assertEqual([f["in_diff"] for f in j["findings"]], [True, False])
+            self.assertEqual(len(posted), n)
+        finally:
+            srv.shutdown()
+        g("checkout", "-q", "main")
+        p = subprocess.run([BIN, "-m", "mock/m", "review", "--base", "main"], cwd=self.repo, env=env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertIn("Nothing to review", p.stdout)
+
     def test_untrusted_project_settings_ignored(self):
         os.makedirs(os.path.join(self.repo, ".vmax"))
         self.write(".vmax/settings.json", json.dumps({

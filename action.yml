@@ -1,0 +1,104 @@
+# V-max pull-request review as a GitHub Action.
+#
+#   on: pull_request
+#   permissions: { contents: read, pull-requests: write }
+#   jobs:
+#     review:
+#       runs-on: ubuntu-latest
+#       steps:
+#         - uses: nemakir92/vmax@v0.19.0
+#           with:
+#             anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+#
+# The review runs read-only (plan mode). The agent never sees the GitHub token: V-max posts the
+# review itself, after the agent has finished. See docs/review.md.
+name: V-max review
+description: Read-only AI code review of a pull request, posted as a review with inline comments.
+author: Kiran Nemade
+branding:
+  icon: check-circle
+  color: purple
+
+inputs:
+  model:
+    description: provider/model that reviews (e.g. anthropic/claude-sonnet-5-5, openai/gpt-5)
+    default: anthropic/claude-sonnet-5-5
+  anthropic-api-key:
+    description: Anthropic API key (for anthropic/... models)
+    default: ""
+  openai-api-key:
+    description: OpenAI API key (for openai/... models)
+    default: ""
+  openrouter-api-key:
+    description: OpenRouter API key (for openrouter/... models)
+    default: ""
+  fail-on:
+    description: Fail the check when a finding is at least this severe (high, medium or low). Empty never fails.
+    default: ""
+  focus:
+    description: What to pay extra attention to
+    default: ""
+  max-turns:
+    description: Most agent steps
+    default: "60"
+  version:
+    description: V-max version to install (default the action's tag, else the latest release)
+    default: ""
+  checkout:
+    description: Check out the pull request's head commit with full history (set false if you already do)
+    default: "true"
+  github-token:
+    description: Token used to post the review
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - if: inputs.checkout == 'true'
+      uses: actions/checkout@v4
+      with:
+        ref: ${{ github.event.pull_request.head.sha }}
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Install V-max
+      shell: bash
+      env:
+        WANT: ${{ inputs.version }}
+        ACTION_REF: ${{ github.action_ref }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        v="$WANT"
+        if [ -z "$v" ]; then
+          case "$ACTION_REF" in v[0-9]*) v="$ACTION_REF" ;; *) v=latest ;; esac
+        fi
+        VMAX_VERSION="$v" VMAX_INSTALL_DIR="$RUNNER_TEMP/vmax-bin" sh "$ACTION_PATH/install.sh"
+        echo "$RUNNER_TEMP/vmax-bin" >> "$GITHUB_PATH"
+    - name: Review
+      shell: bash
+      env:
+        # Inputs reach the script only as environment variables, never pasted into it.
+        MODEL: ${{ inputs.model }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        FOCUS: ${{ inputs.focus }}
+        MAX_TURNS: ${{ inputs.max-turns }}
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
+        OPENAI_API_KEY: ${{ inputs.openai-api-key }}
+        OPENROUTER_API_KEY: ${{ inputs.openrouter-api-key }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        VMAX_NO_UPDATE_CHECK: "1"
+      run: |
+        case "$MODEL" in
+          anthropic/*) key="$ANTHROPIC_API_KEY" ;;
+          openai/*) key="$OPENAI_API_KEY" ;;
+          openrouter/*) key="$OPENROUTER_API_KEY" ;;
+          *) key=set ;;
+        esac
+        if [ -z "$key" ]; then
+          # Pull requests from forks get no secrets.
+          echo "::notice title=V-max review skipped::no API key for $MODEL (pull requests from forks get no secrets)"
+          exit 0
+        fi
+        args=(-m "$MODEL" --max-turns "$MAX_TURNS" --no-session-persistence review --github)
+        [ -n "$FAIL_ON" ] && args+=(--fail-on "$FAIL_ON")
+        [ -n "$FOCUS" ] && args+=(--focus "$FOCUS")
+        vmax "${args[@]}"

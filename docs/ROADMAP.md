@@ -7,7 +7,7 @@ Status: **Shipped**; **Partly**: partly shipped, or available through an extensi
 | 1 | Multi-file codebase editing and refactoring | Shipped | `Read`/`Write`/`Edit`/`ApplyPatch` (atomic multi-file)/`Glob`/`Grep`/`Symbols`/`Lsp`; read-before-write and stale-file protection; diffs in results |
 | 2 | Autonomous shell, build and test execution | Shipped | `Bash` tool (sandboxed, timeouts, cancellation), allow-rules for unattended runs |
 | 3 | Iterative error debugging and self-correction | Shipped | Errors returned to the model, nudge after 3 identical failures, max-token continuation, language-server errors after every edit, configured `checks` that must pass before finishing, `Stop` hooks |
-| 4 | Read-only planning and automated code review | Shipped | `plan` mode + `ExitPlanMode` approval, `/review`, `/security-review`, reviewer subagents |
+| 4 | Read-only planning and automated code review | Shipped | `plan` mode + `ExitPlanMode` approval, `/review`, `/security-review`, reviewer subagents; `vmax review` (findings with file, line and severity; `--json`, `--fail-on`) and a GitHub Action posting pull-request reviews with inline comments, without repeating earlier findings |
 | 5 | Sandboxed execution and configurable permission modes | Shipped | 4 modes, allow/ask/deny rules, bubblewrap / Seatbelt sandbox, hard guards |
 | 6 | Full Git workflow and pull request automation | Shipped | `/commit`, `/pr` (gh / glab), git safety prompt, push/force-push guards, CI review pipelines |
 | 7 | Checkpoints, snapshots and session rewind | Shipped | Per-prompt file checkpoints, `/rewind`; git snapshots with `/snapshot` and `/restore` |

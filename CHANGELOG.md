@@ -3,6 +3,20 @@
 All notable changes. Versions follow [semantic versioning](https://semver.org); before 1.0, minor
 versions may change behaviour.
 
+## 0.19.0
+**Pull request review bot**
+- `vmax review` reviews this branch against its base (origin's default branch, or `--base`) in
+  plan mode and reports findings with file, line, severity and a suggested fix. `--json` gives
+  machine-readable output, `--fail-on high|medium|low` sets a failing exit status for CI, and
+  `--focus` says what to look at closely.
+- `--github` posts the result as a GitHub pull-request review: a summary, an inline comment on
+  each finding in the changed lines, and the other findings in the summary. Re-runs do not repeat
+  findings already on the pull request. The agent never has the GitHub token; V-max posts after
+  it has finished. `GITHUB_API_URL` supports GitHub Enterprise Server.
+- A GitHub Action in this repository (`uses: nemakir92/vmax@v0.19.0`) installs V-max and reviews
+  every pull request. It skips fork pull requests, which get no secrets, with a notice. See
+  [docs/review.md](docs/review.md).
+
 ## 0.18.0
 **PDFs and image generation**
 - `Read` reads PDFs with any model: text page by page, up to 20 pages at a time (`pages: "1-5"`).

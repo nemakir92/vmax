@@ -141,7 +141,7 @@ Every tool call passes through these layers. Details are in [docs/SECURITY.md](d
 | **Reasoning** | One effort setting for every provider: `--effort`, `/effort low…max`, **ultrathink** in a prompt, or the `✻` pill in VS Code. Claude's thinking streams live and collapses to “Thought for Ns” (**ctrl+o** shows it), and it is sent back with later requests so the model keeps its reasoning across tool calls. Also OpenAI `reasoning_effort`, OpenRouter, and reasoning text from DeepSeek, vLLM and Ollama. See [docs/reasoning.md](docs/reasoning.md) |
 | **Streaming** | Replies appear as they are written (Anthropic and OpenAI-compatible SSE), with automatic recovery when a connection drops mid-reply |
 | **Self-correction** | Errors feed back into the loop. The agent is nudged after the same call fails 3 times, truncated output is continued automatically, and `Stop` hooks can keep the agent working until a check passes (e.g. tests) |
-| **Planning & review** | `plan` mode + `ExitPlanMode` approval, `/review`, `/security-review` (always read-only) |
+| **Planning & review** | `plan` mode + `ExitPlanMode` approval, `/review`, `/security-review` (always read-only); **`vmax review`** for a branch, and a GitHub Action (`uses: nemakir92/vmax@v0.19.0`) that reviews every pull request with inline comments ([docs](docs/review.md)) |
 | **Git & PRs** | `/commit`, `/pr` (via `gh`/`glab`), git safety rules, `/snapshot` |
 | **Checkpoints** | Automatic per-prompt file checkpoints. `/checkpoints` and `/rewind N` restore files and conversation. `/snapshot` and `/restore` cover whole-tree git snapshots, including changes made by shell commands |
 | **Sessions** | JSONL transcripts. Resume with `-c` (latest) or `-r <id>`, and list them with `vmax sessions` |

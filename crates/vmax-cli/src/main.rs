@@ -9,6 +9,7 @@ mod login;
 mod mcp_cmd;
 mod ops;
 mod repl;
+mod review;
 mod serve;
 mod server;
 mod session;
@@ -322,6 +323,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: AuditCmd,
     },
+    /// Read-only review of this branch's changes; can post it on the GitHub pull request
+    Review(review::ReviewArgs),
     /// MCP servers: list them, sign in to HTTP servers with OAuth, sign out
     Mcp {
         #[command(subcommand)]
@@ -840,6 +843,9 @@ async fn real_main(cli: Cli) -> Result<i32> {
             } else {
                 serve::run_ws(*port, allow_origin.clone()).await
             };
+        }
+        Some(Cmd::Review(args)) => {
+            return review::run(&cli, args, cwd).await;
         }
         Some(Cmd::Mcp { cmd }) => {
             return mcp_cmd::run(cmd, &cwd).await;

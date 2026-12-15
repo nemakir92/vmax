@@ -103,6 +103,7 @@ nav:
       - User guide: user-guide.md
       - Configuration reference: configuration.md
       - Reasoning and thinking: reasoning.md
+      - Pull request reviews: review.md
   - Teams:
       - V-max Server: server.md
       - V-max Server on AWS: aws.md

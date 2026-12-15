@@ -1,27 +1,18 @@
-# .github/workflows/vmax-review.yml — automatic read-only review on every PR
-name: V-max Review
+# .github/workflows/vmax-review.yml: a read-only V-max review on every pull request, posted as a
+# GitHub review with inline comments. See docs/review.md.
+name: V-max review
 on:
   pull_request:
-    types: [opened, synchronize]
+    types: [opened, synchronize, ready_for_review]
 permissions:
   contents: read
   pull-requests: write
 jobs:
   review:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo install --locked --git https://github.com/nemakir92/vmax vmax
-      - name: Review (plan mode = strictly read-only)
-        env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          vmax -p "Review the changes in git diff $BASE...HEAD. Report bugs, security issues and missing tests
-          ranked by severity with file:line. Be concise; say 'No significant issues' if none." \
-            --permission-mode plan --max-turns 40 --output-format json > review.json
-          gh pr comment ${{ github.event.pull_request.number }} \
-            --body "$(python3 -c 'import json;r=json.load(open("review.json"));print("### ▲ V-max review\n\n"+r["result"])')"
+      - uses: nemakir92/vmax@v0.19.0
+        with:
+          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          # fail-on: high
