@@ -246,6 +246,8 @@ pub struct Settings {
     pub budget: crate::budget::BudgetSettings,
     /// OpenTelemetry (OTLP/HTTP) export of the same records plus usage metrics.
     pub telemetry: crate::managed::TelemetrySettings,
+    /// Per-prompt model rules, fallbacks and budget downshift (see `router.rs`).
+    pub router: crate::router::RouterSettings,
     /// The organisation's managed policy, when one is deployed.
     #[serde(skip)]
     pub managed: Option<std::sync::Arc<crate::managed::ManagedPolicy>>,
@@ -354,6 +356,7 @@ impl Default for Settings {
             usage_log: Default::default(),
             budget: Default::default(),
             telemetry: Default::default(),
+            router: Default::default(),
             managed: None,
         }
     }
@@ -393,6 +396,7 @@ pub struct SettingsLayer {
     pub usage_log: Option<crate::managed::UsageLogSettings>,
     pub budget: Option<crate::budget::BudgetSettings>,
     pub telemetry: Option<crate::managed::TelemetrySettings>,
+    pub router: Option<crate::router::RouterSettings>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -467,6 +471,15 @@ impl Settings {
                 "audit / telemetry / usage_log / budget settings in project files are ignored"
                     .into(),
             );
+        }
+        if let Some(r) = l.router {
+            // Fallbacks can send your prompts (and your money) to other providers, so an
+            // untrusted repository may not set them.
+            if untrusted_project {
+                warnings.push("ignored router settings from untrusted project settings".into());
+            } else {
+                self.router = r;
+            }
         }
         if let Some(v) = l.update_check {
             // A repository must not be able to silence update notices.

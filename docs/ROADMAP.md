@@ -27,6 +27,7 @@ Status: **Shipped**; **Partly**: partly shipped, or available through an extensi
 | 21 | Cross-surface support (CLI, IDE, desktop, web, mobile) | Partly | Shipped: CLI, VS Code, and the `vmax serve` app server (stdio + WebSocket). Planned: JetBrains, desktop and web apps on the same protocol |
 | 22 | Cross-device session handoff and chat triggers | Partly | Shipped: `@vmax` mention trigger (GitHub Actions); sessions are portable JSONL. Planned: handoff through `vmax serve` + sync |
 | 23 | Programmatic Agent SDKs | Shipped | Rust: `vmax-core` (`vmax_core::build` → `Agent::run`). Python: `vmax_sdk` (`query`, `run`, `run_sync`). Planned: TypeScript SDK |
+| 24 | Model routing and failover | Shipped | `router` settings: per-prompt rules (keywords, length, images), fallback models on outages and rate limits, switch to a cheaper model at a budget warning; `/router` |
 
 ## v0.4: professional terminal experience (Tier 1)
 * Full-screen interface (ratatui): markdown and syntax highlighting, collapsible tool output, coloured diffs, inline approvals with a diff preview, plan approval panel, command completion, history, mouse scrolling, classic fallback.

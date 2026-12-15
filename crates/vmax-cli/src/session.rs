@@ -53,6 +53,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("stop", "<name|all>", "stop a teammate"),
     ("model", "[provider/model]", "show or switch the model"),
     (
+        "router",
+        "",
+        "model rules, fallbacks and budget downshift in effect",
+    ),
+    (
         "effort",
         "[level]",
         "reasoning effort: low | medium | high | xhigh | max | default",
@@ -576,6 +581,7 @@ impl Session {
                 }
                 Err(_) => ui.print(&busy),
             },
+            "router" => ui.print(&ctx.router.describe()),
             "cost" => ui.print(&self.tracker.report()),
             "usage" => ui.print(
                 &crate::usage::command(args, &ctx.settings, &self.tracker, &ctx.budget).await,

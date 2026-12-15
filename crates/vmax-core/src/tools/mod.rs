@@ -191,6 +191,8 @@ pub struct ToolCtx {
     pub audit: Option<Arc<crate::audit::Audit>>,
     /// Your daily / monthly spending limits, shared by every agent of the session.
     pub budget: Arc<crate::budget::Budget>,
+    /// Model rules, fallbacks and budget downshift, shared by every agent of the session.
+    pub router: Arc<crate::router::Router>,
 }
 
 impl ToolCtx {

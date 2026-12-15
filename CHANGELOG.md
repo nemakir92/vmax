@@ -4,6 +4,16 @@ All notable changes. Versions follow [semantic versioning](https://semver.org); 
 versions may change behaviour.
 
 ## Unreleased
+**Model router**
+- New `router` setting. `rules` pick the model for each prompt by keywords, prompt length or
+  attached images (for example, questions to the small model). `fallbacks` answer when the
+  current model is overloaded, rate limited, down or unreachable, in order, for the rest of that
+  prompt. `on_budget_warning` switches the session to a cheaper model once a budget warning is
+  reached. See [docs/configuration.md](docs/configuration.md#model-router).
+- `/router` shows the rules, fallbacks and downshift in effect. Every switch is announced and
+  priced at the model that answered.
+- Routed models go through the managed model allow-list; untrusted projects cannot set `router`.
+
 **Native Windows sandbox**
 - Shell commands, checks and language servers on Windows run with a restricted, low-integrity
   token in a Job Object. Each project gets its own SID that can write only to the workspace and

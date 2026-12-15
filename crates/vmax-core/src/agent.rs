@@ -239,6 +239,87 @@ impl Agent {
 
     /// Run one user prompt to completion. Returns the final assistant text.
     pub async fn run(&mut self, prompt: Vec<ContentBlock>) -> Result<String> {
+        let base = crate::router::Route {
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            spec: self.provider_spec.clone(),
+        };
+        if self.ctx.depth == 0 {
+            self.route_prompt(&prompt);
+        }
+        let result = self.run_prompt(prompt).await;
+        // A routed or fallback model lasts for one prompt; the next prompt is routed afresh
+        // (a budget downshift is re-applied by `route_prompt`).
+        self.switch_model(base);
+        result
+    }
+
+    /// Start this prompt on the model the router picks, if any.
+    fn route_prompt(&mut self, prompt: &[ContentBlock]) {
+        let text: String = prompt
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let has_images = prompt
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Image { .. }));
+        let Some((spec, why)) = self.ctx.router.choose(&text, has_images) else {
+            return;
+        };
+        if spec == self.provider_spec {
+            return;
+        }
+        match self.ctx.router.resolve(&spec) {
+            Ok(r) => {
+                self.switch_model(r);
+                self.emit(AgentEvent::Notice {
+                    message: format!("router: {spec} for this prompt ({why})"),
+                });
+            }
+            Err(e) => self.emit(AgentEvent::Notice {
+                message: format!(
+                    "router: can't use {spec} ({why}): {e}; staying on {}",
+                    self.provider_spec
+                ),
+            }),
+        }
+    }
+
+    /// Point this agent at another model, dropping thinking the new model can't verify.
+    fn switch_model(&mut self, r: crate::router::Route) {
+        if r.spec == self.provider_spec && r.model == self.model {
+            return;
+        }
+        if r.model != self.model {
+            self.drop_thinking();
+        }
+        self.provider = r.provider;
+        self.model = r.model;
+        self.provider_spec = r.spec;
+    }
+
+    /// Switch to the next configured fallback that can be built. Returns its spec.
+    fn next_fallback(&mut self, tried: &mut Vec<String>) -> Option<String> {
+        for spec in self.ctx.router.fallbacks_after(tried) {
+            tried.push(spec.clone());
+            match self.ctx.router.resolve(&spec) {
+                Ok(r) => {
+                    self.switch_model(r);
+                    return Some(spec);
+                }
+                Err(e) => self.emit(AgentEvent::Notice {
+                    message: format!("router: fallback {spec} unavailable: {e}"),
+                }),
+            }
+        }
+        None
+    }
+
+    async fn run_prompt(&mut self, prompt: Vec<ContentBlock>) -> Result<String> {
         self.ctx.cancel.reset();
         let prompt_text: String = prompt
             .iter()
@@ -328,73 +409,112 @@ impl Agent {
                     });
                     return Ok(msg);
                 }
-                crate::budget::Verdict::Warn(msg) => self.emit(AgentEvent::Notice { message: msg }),
+                crate::budget::Verdict::Warn(msg) => {
+                    self.emit(AgentEvent::Notice { message: msg });
+                    if let Some(spec) = self.ctx.router.downshift() {
+                        match self.ctx.router.resolve(&spec) {
+                            Ok(r) => {
+                                self.switch_model(r);
+                                self.emit(AgentEvent::Notice {
+                                    message: format!(
+                                        "router: budget warning reached, using {spec} for the rest of the session"
+                                    ),
+                                });
+                            }
+                            Err(e) => self.emit(AgentEvent::Notice {
+                                message: format!("router: can't switch to {spec}: {e}"),
+                            }),
+                        }
+                    }
+                }
                 crate::budget::Verdict::Ok => {}
             }
-            let req = CompletionRequest {
-                model: self.model.clone(),
-                system: self.system(),
-                messages: self.messages.clone(),
-                tools: self.tool_specs(),
-                max_tokens: self.ctx.settings.max_output_tokens,
-                cache_key: self
-                    .session
-                    .as_ref()
-                    .map(|s| format!("{}:{}", s.id, self.name)),
-                reasoning: Some(reasoning),
-            };
-            let call_started = std::time::Instant::now();
-            let resp = if self.ctx.settings.stream {
-                let events = self.ctx.events.clone();
-                let agent = self.name.clone();
-                let show = reasoning.show;
-                let on = move |d: crate::providers::StreamDelta| match d {
-                    crate::providers::StreamDelta::Text(text) => events(AgentEvent::TextDelta {
-                        agent: agent.clone(),
-                        text,
-                    }),
-                    crate::providers::StreamDelta::Thinking(text) => {
-                        if show {
-                            events(AgentEvent::ThinkingDelta {
+            let mut tried = vec![self.provider_spec.clone()];
+            let (resp, call_ms) = loop {
+                let req = CompletionRequest {
+                    model: self.model.clone(),
+                    system: self.system(),
+                    messages: self.messages.clone(),
+                    tools: self.tool_specs(),
+                    max_tokens: self.ctx.settings.max_output_tokens,
+                    cache_key: self
+                        .session
+                        .as_ref()
+                        .map(|s| format!("{}:{}", s.id, self.name)),
+                    reasoning: Some(reasoning),
+                };
+                let call_started = std::time::Instant::now();
+                let resp = if self.ctx.settings.stream {
+                    let events = self.ctx.events.clone();
+                    let agent = self.name.clone();
+                    let show = reasoning.show;
+                    let on = move |d: crate::providers::StreamDelta| match d {
+                        crate::providers::StreamDelta::Text(text) => {
+                            events(AgentEvent::TextDelta {
                                 agent: agent.clone(),
                                 text,
                             })
                         }
+                        crate::providers::StreamDelta::Thinking(text) => {
+                            if show {
+                                events(AgentEvent::ThinkingDelta {
+                                    agent: agent.clone(),
+                                    text,
+                                })
+                            }
+                        }
+                        crate::providers::StreamDelta::Reset => events(AgentEvent::StreamReset {
+                            agent: agent.clone(),
+                        }),
+                    };
+                    tokio::select! {
+                        r = self.provider.stream(&req, &on) => r,
+                        _ = self.ctx.cancel.cancelled() => return Err(anyhow!("interrupted")),
                     }
-                    crate::providers::StreamDelta::Reset => events(AgentEvent::StreamReset {
-                        agent: agent.clone(),
-                    }),
+                } else {
+                    tokio::select! {
+                        r = self.provider.complete(&req) => r,
+                        _ = self.ctx.cancel.cancelled() => return Err(anyhow!("interrupted")),
+                    }
                 };
-                tokio::select! {
-                    r = self.provider.stream(&req, &on) => r,
-                    _ = self.ctx.cancel.cancelled() => return Err(anyhow!("interrupted")),
-                }
-            } else {
-                tokio::select! {
-                    r = self.provider.complete(&req) => r,
-                    _ = self.ctx.cancel.cancelled() => return Err(anyhow!("interrupted")),
-                }
-            };
-            let call_ms = call_started.elapsed().as_millis() as u64;
-            let resp = match resp {
-                Ok(r) => r,
-                Err(e) => {
-                    if let Some(a) = &self.ctx.audit {
-                        a.record(
+                let call_ms = call_started.elapsed().as_millis() as u64;
+                match resp {
+                    Ok(r) => break (r, call_ms),
+                    Err(e) => {
+                        if let Some(a) = &self.ctx.audit {
+                            a.record(
                             "model_error",
                             json!({"agent": self.name, "model": self.provider_spec, "ms": call_ms,
                                    "error_kind": error_kind(&e)}),
                         );
-                        a.count(
-                            "vmax.model.errors",
-                            &[
-                                ("model", self.provider_spec.as_str()),
-                                ("kind", error_kind(&e)),
-                            ],
-                            1.0,
-                        );
+                            a.count(
+                                "vmax.model.errors",
+                                &[
+                                    ("model", self.provider_spec.as_str()),
+                                    ("kind", error_kind(&e)),
+                                ],
+                                1.0,
+                            );
+                        }
+                        if crate::router::is_failover_error(&e) {
+                            let failed = self.provider_spec.clone();
+                            if let Some(next) = self.next_fallback(&mut tried) {
+                                if self.ctx.settings.stream {
+                                    self.emit(AgentEvent::StreamReset {
+                                        agent: self.name.clone(),
+                                    });
+                                }
+                                self.emit(AgentEvent::Notice {
+                                    message: format!(
+                                        "router: {failed} failed ({}), switching to {next}",
+                                        error_kind(&e)
+                                    ),
+                                });
+                                continue;
+                            }
+                        }
+                        return Err(e);
                     }
-                    return Err(e);
                 }
             };
             self.usage += resp.usage;

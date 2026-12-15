@@ -4,7 +4,8 @@
 //! call in a conversation (n = number of assistant messages already present). Each element is
 //! an array of blocks: `{"text": "..."}`, `{"thinking": "..."}` or `{"tool": "Name", "input": {...}}`.
 //! `VMAX_MOCK_RECORD` names a file that gets one JSON line per request (model, reasoning,
-//! number of messages), so tests can check what would have been sent.
+//! number of messages), so tests can check what would have been sent. A model id of the form
+//! `fail-<status>` (e.g. `mock/fail-529`) fails every request with that HTTP status.
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
@@ -86,6 +87,12 @@ impl Provider for MockProvider {
             {
                 let _ = writeln!(f, "{line}");
             }
+        }
+        // "mock/fail-529" etc. fails like a real API outage (router fallback tests).
+        if let Some(code) = req.model.strip_prefix("fail-") {
+            return Err(anyhow!(
+                "model API error {code} (mock outage): try again later"
+            ));
         }
         // Summarisation requests (compaction) get a canned summary.
         if req.tools.is_empty() && req.system.contains("summariz") {

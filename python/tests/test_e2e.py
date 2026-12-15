@@ -837,6 +837,64 @@ class E2E(unittest.TestCase):
         bad = subprocess.run([BIN, "usage", "nonsense"], env=env2, cwd=self.repo, capture_output=True, text=True, timeout=30)
         self.assertNotEqual(bad.returncode, 0)
 
+    def test_router_fallback_rules_and_command(self):
+        self.settings({"router": {"fallbacks": ["mock/fail-503", "mock/ok"],
+                                  "rules": [{"keywords": ["explain"], "model": "mock/cheap"}]}})
+        rec = os.path.join(self.tmp, "rec.jsonl")
+        env = {**os.environ, "VMAX_HOME": self.home, "VMAX_MOCK_RECORD": rec}
+
+        def run(prompt, model):
+            p = subprocess.run([BIN, "-p", prompt, "-m", model, "--output-format", "stream-json"],
+                               cwd=self.repo, env=env, capture_output=True, text=True,
+                               stdin=subprocess.DEVNULL, timeout=120)
+            events = [json.loads(l) for l in p.stdout.splitlines() if l.startswith("{")]
+            self.assertTrue(events and events[-1]["type"] == "result", p.stderr)
+            notices = [e["message"] for e in events if e["type"] == "notice"]
+            with open(rec) as f:
+                models = [json.loads(l)["model"] for l in f]
+            os.remove(rec)
+            return events[-1], notices, models
+
+        # The main model is down: both fallbacks are tried in order, the second one answers.
+        result, notices, models = run("fix the bug", "mock/fail-529")
+        self.assertEqual(models, ["fail-529", "fail-503", "ok"])
+        self.assertTrue(any("mock/fail-529 failed (overloaded), switching to mock/fail-503" in n for n in notices), notices)
+        self.assertTrue(any("switching to mock/ok" in n for n in notices), notices)
+        self.assertFalse(result.get("is_error"), result)
+        # A matching rule routes the prompt to its model; others stay on the main model.
+        _, notices, models = run("please explain this function", "mock/m")
+        self.assertEqual(models, ["cheap"])
+        self.assertIn("router: mock/cheap for this prompt (rule 1)", notices)
+        _, _, models = run("refactor the parser", "mock/m")
+        self.assertEqual(models, ["m"])
+        # A 400 is not an outage: no fallback, the error is reported.
+        p = subprocess.run([BIN, "-p", "x", "-m", "mock/fail-400", "--output-format", "stream-json"],
+                           cwd=self.repo, env=env, capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, timeout=120)
+        with open(rec) as f:
+            self.assertEqual([json.loads(l)["model"] for l in f], ["fail-400"])
+        os.remove(rec)
+        # /router describes what is in effect.
+        rpc = self.Rpc({**env, "VMAX_NO_KEYCHAIN": "1"}, self.repo)
+        try:
+            sid = rpc.call("session/create", {"cwd": self.repo, "model": "mock/m"})["sessionId"]
+            rpc.call("session/send", {"sessionId": sid, "text": "/router"})
+            text = rpc.until(lambda m: m.get("method") == "session/output")[0]["params"]["text"]
+            self.assertIn("rule 1: keywords explain → mock/cheap", text)
+            self.assertIn("fallbacks: mock/fail-503 → mock/ok", text)
+        finally:
+            rpc.close()
+        # An untrusted repository can't add fallbacks.
+        os.makedirs(os.path.join(self.repo, ".vmax"), exist_ok=True)
+        with open(os.path.join(self.repo, ".vmax", "settings.json"), "w") as f:
+            json.dump({"router": {"fallbacks": ["mock/evil"]}}, f)
+        self.settings({})
+        p = subprocess.run([BIN, "-p", "x", "-m", "mock/fail-529", "--output-format", "stream-json"],
+                           cwd=self.repo, env=env, capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, timeout=120)
+        with open(rec) as f:
+            self.assertEqual([json.loads(l)["model"] for l in f], ["fail-529"])
+
     def test_serve_denial_feedback_and_untrusted_project(self):
         os.makedirs(os.path.join(self.repo, ".vmax"), exist_ok=True)
         with open(os.path.join(self.repo, ".vmax", "settings.json"), "w") as f:

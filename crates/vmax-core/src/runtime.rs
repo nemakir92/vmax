@@ -518,10 +518,12 @@ pub async fn build(opts: RuntimeOptions) -> Result<Runtime> {
         );
     }
     let budget = crate::budget::Budget::from_settings(&settings);
+    let router = crate::router::Router::new(settings.clone());
     let ctx = ToolCtx {
         lsp,
         audit,
         budget,
+        router,
         agent_name: "main".into(),
         cwd: cwd.clone(),
         project_dir: pdir.clone(),
