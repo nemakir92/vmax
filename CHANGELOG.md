@@ -3,7 +3,7 @@
 All notable changes. Versions follow [semantic versioning](https://semver.org); before 1.0, minor
 versions may change behaviour.
 
-## Unreleased
+## 0.16.0
 **Model router**
 - New `router` setting. `rules` pick the model for each prompt by keywords, prompt length or
   attached images (for example, questions to the small model). `fallbacks` answer when the

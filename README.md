@@ -296,12 +296,13 @@ The status line shows the model, how full the context window is, **session cost 
 * **Your budget**: `/usage budget daily 5` and/or `/usage budget monthly 100` (saved to `~/.vmax/settings.json`). You get a notice at 80% (`/usage budget warn 70` to change it); at 100% the agent stops before its next request (teammates and subagents too) until you run `/usage budget allow` for the rest of the day / month, or raise the limit. `/usage budget off` removes it. Only your own settings can set a budget, never a repository's.
 * **Team server**: signed in with `vmax login --server`, `/usage` also shows your monthly budget there, and **`/usage team`** shows everyone's spend and the top models (administrators only).
 * **From a shell**: `vmax usage [period]`, `vmax usage month --json` for scripts, `vmax usage 30d --csv > usage.csv` (one line per call) for spreadsheets.
+* **Model router**: `"router"` in `~/.vmax/settings.json` sends matching prompts to a cheaper model (`{"keywords": ["explain"], "model": "small"}`), falls back to other models when one is overloaded or down (`"fallbacks": ["openai/gpt-5"]`), and switches to a cheaper model at a budget warning (`"on_budget_warning": "small"`). `/router` shows what is in effect; see [docs/configuration.md](docs/configuration.md#model-router).
 
 ## Interactive commands
 
 ```
 /agent  /agent <name>  /team  /msg <name> <text>  /stop <name|all>      y / a / n → answer approvals
-/help  /status  /copy  /model [p/m]  /mode [m]  /plan  /review  /security-review  /init  /commit  /pr
+/help  /status  /copy  /model [p/m]  /router  /mode [m]  /plan  /review  /security-review  /init  /commit  /pr
 /compact [focus]  /context  /cost  /usage  /checkpoints  /rewind <n>  /snapshot  /snapshots  /restore <ref>
 /memory  /remember <fact>  /todos  /skills  /agents  /commands  /mcp  /permissions  /allow <rule>
 /sessions  /clear  /exit        # <note> → memory     @file / @image.png → attach     ctrl+c → interrupt
