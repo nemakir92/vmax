@@ -338,6 +338,88 @@ class E2E(unittest.TestCase):
         finally:
             srv.shutdown()
 
+    def make_pdfs(self):
+        try:
+            from reportlab.pdfgen import canvas
+        except ImportError:
+            self.skipTest("reportlab not installed")
+        c = canvas.Canvas(os.path.join(self.repo, "doc.pdf"))
+        for i in range(1, 4):
+            c.drawString(72, 720, "Page %d: the invoice total is %d rupees." % (i, i * 100))
+            c.showPage()
+        # A page with only a drawing: no text layer, like a scan.
+        c.rect(100, 400, 300, 200, fill=1)
+        c.showPage()
+        c.save()
+        c = canvas.Canvas(os.path.join(self.repo, "long.pdf"))
+        for i in range(1, 31):
+            c.drawString(72, 720, "Chapter %d body." % i)
+            c.showPage()
+        c.save()
+
+    def test_read_pdf_pages_and_scans(self):
+        self.make_pdfs()
+        ev = self.run_vmax([
+            [{"tool": "Read", "input": {"file_path": "doc.pdf"}}],
+            [{"tool": "Read", "input": {"file_path": "long.pdf"}}],
+            [{"tool": "Read", "input": {"file_path": "long.pdf", "pages": "25-27"}}],
+            [{"tool": "Read", "input": {"file_path": "long.pdf", "pages": "1-25"}}],
+            [{"text": "done"}]])
+        doc, first, picked, too_many = [e["output"] for e in self.ends(ev, "Read")]
+        self.assertIn("PDF", doc)
+        self.assertIn("4 pages", doc)
+        self.assertIn("--- page 2 ---\nPage 2: the invoice total is 200 rupees.", doc)
+        if shutil.which("pdftoppm"):
+            self.assertIn("(no text layer; the page is attached as an image)", doc)
+        else:
+            self.assertIn("no text layer", doc)
+        self.assertIn("30 pages (showing pages 1-20", first)
+        self.assertNotIn("Chapter 21 body", first)
+        self.assertIn("Chapter 26 body", picked)
+        self.assertNotIn("Chapter 24 body", picked)
+        self.assertIn("at most 20", too_many)
+
+    def test_pdf_mention_inlines_text(self):
+        self.make_pdfs()
+        script = os.path.join(self.tmp, "p.json")
+        with open(script, "w") as f:
+            json.dump([{"match": "the invoice total is 300 rupees", "steps": [[{"text": "pdf-seen"}]]},
+                       {"match": "*", "steps": [[{"text": "no pdf"}]]}], f)
+        env = {**os.environ, "VMAX_HOME": self.home, "VMAX_MOCK_SCRIPT": script, "VMAX_NO_KEYCHAIN": "1"}
+        rpc = self.Rpc(env, self.repo)
+        try:
+            sid = rpc.call("session/create", {"cwd": self.repo, "model": "mock/m"})["sessionId"]
+            rpc.call("session/send", {"sessionId": sid, "text": "what is the total on page 3 of @doc.pdf"})
+            done = rpc.until(lambda m: m.get("method") == "session/event" and m["params"]["event"]["type"] == "done")[0]
+            self.assertEqual(done["params"]["event"]["result"], "pdf-seen")
+        finally:
+            rpc.close()
+
+    def test_generate_image(self):
+        # Without image_generation.model there is no tool.
+        ev = self.run_vmax([[{"tool": "GenerateImage", "input": {"prompt": "x", "path": "a.png"}}], [{"text": "x"}]])
+        self.assertFalse(any(e["type"] == "tool_start" and e.get("name") == "GenerateImage" for e in ev))
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "a.png")))
+        self.settings({"image_generation": {"model": "mock/img", "price_usd": 0.05}})
+        ev = self.run_vmax([
+            [{"tool": "GenerateImage", "input": {"prompt": "a red fox logo", "path": "assets/logo.jpg"}}],
+            [{"tool": "GenerateImage", "input": {"prompt": "a red fox logo, flat style", "path": "assets/logo.png", "size": "1024x1024"}}],
+            [{"text": "done"}]], "--permission-mode", "accept-edits")
+        bad, good = self.ends(ev, "GenerateImage")
+        self.assertTrue(bad["is_error"])
+        self.assertIn(".png", bad["output"])
+        self.assertFalse(good["is_error"], good)
+        self.assertIn("with mock/img", good["output"])
+        with open(os.path.join(self.repo, "assets", "logo.png"), "rb") as f:
+            self.assertTrue(f.read().startswith(b"\x89PNG"))
+        j = json.loads(subprocess.run([BIN, "usage", "today", "--json"], cwd=self.repo, env={**os.environ, "VMAX_HOME": self.home},
+                                      capture_output=True, text=True, timeout=30).stdout)
+        self.assertAlmostEqual(j["summary"]["total"]["cost_usd"], 0.05, places=6)
+        # In default mode, saving an image asks like any edit (headless: denied).
+        ev = self.run_vmax([[{"tool": "GenerateImage", "input": {"prompt": "x", "path": "b.png"}}], [{"text": "x"}]])
+        self.assertTrue(self.denials(ev))
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "b.png")))
+
     def test_untrusted_project_settings_ignored(self):
         os.makedirs(os.path.join(self.repo, ".vmax"))
         self.write(".vmax/settings.json", json.dumps({

@@ -3,6 +3,17 @@
 All notable changes. Versions follow [semantic versioning](https://semver.org); before 1.0, minor
 versions may change behaviour.
 
+## 0.18.0
+**PDFs and image generation**
+- `Read` reads PDFs with any model: text page by page, up to 20 pages at a time (`pages: "1-5"`).
+  Scanned pages are rendered to images with `pdftoppm` (inside the sandbox) when poppler-utils
+  is installed. `@report.pdf` in a prompt adds the PDF's text. The parser is pure Rust; broken
+  PDFs give an error instead of crashing.
+- New `GenerateImage` tool, on when `image_generation.model` is set (for example
+  `openai/gpt-image-1`): saves a PNG in the project and shows it to the model. Saving asks like
+  an edit. `image_generation.price_usd` counts each image in `/usage` and against your budget.
+  Untrusted projects cannot turn it on, and managed policy can disable it (`image_generation`).
+
 ## 0.17.0
 **MCP sign-in, resources and prompts**
 - HTTP MCP servers that need an account sign in with OAuth: `vmax mcp login <server>` finds the

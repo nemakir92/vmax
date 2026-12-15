@@ -4,8 +4,10 @@ pub mod bash;
 pub mod browser;
 pub mod code;
 pub mod fs;
+pub mod image_gen;
 pub mod meta;
 pub mod patch;
+pub mod pdf;
 pub mod team;
 pub mod web;
 

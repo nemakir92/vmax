@@ -25,6 +25,7 @@ Settings are JSON, merged in this order (later wins, except where noted):
 | `pricing` | USD per million tokens per model, for the cost display |
 | `context_window`, `compact_threshold`, `max_turns`, `max_output_tokens` | context and loop limits |
 | `usage_log` | `{enabled, dir, retention_months}`: the local usage log behind `vmax ops` and `/usage` (your settings only; see [V-max Ops](ops.md)) |
+| `image_generation` | `{model, size, price_usd}`: turns on the `GenerateImage` tool (e.g. `openai/gpt-image-1`); see [PDFs and images](#pdfs-and-images) |
 | `router` | `{rules, fallbacks, on_budget_warning}`: pick a model per prompt, fall back when a model is down, switch to a cheaper model at a budget warning (your settings or a trusted project; see [Model router](#model-router)) |
 | `budget` | `{daily_usd, monthly_usd, warn_at}`: your spending limits; a notice at `warn_at` (0.8), a stop before the next request at 100% (your settings only; set with `/usage budget`) |
 | `audit` | `{enabled, dir, include_inputs}`: local hash-chained audit log (your settings or policy only) |
@@ -117,4 +118,27 @@ order; the last one takes the rest of the line:
 ```
 /mcp__github__review_pr pr=42 focus on error handling
 ```
+
+## PDFs and images
+
+**Reading PDFs.** The `Read` tool reads PDFs with every model and provider: it returns the text
+page by page, up to 20 pages at a time (`pages: "1-5"` or `"2,4,7-9"` picks pages). Pages with no
+text layer, such as scans and pictures, are rendered to images with `pdftoppm` (from
+poppler-utils) when it is installed, inside the sandbox, and the model sees them. `@report.pdf`
+in a prompt adds the PDF's text directly. The PDF parser is written in Rust and runs inside
+V-max; malformed files give an error, not a crash.
+
+**Generating images.** Set an image model to give the agent a `GenerateImage` tool, which saves
+a PNG in the project (icons, illustrations, placeholder art, mockups) and shows it to the model:
+
+```json
+"image_generation": { "model": "openai/gpt-image-1", "size": "1024x1024", "price_usd": 0.04 }
+```
+
+It works with OpenAI and OpenAI-compatible servers that implement `/images/generations`, using
+the provider's stored key. Saving the image is an edit, so it asks like other edits (unless
+accept-edits mode or an allow rule such as `GenerateImage` says otherwise). `price_usd`, what one
+image costs you, is counted in `/usage` and against your budget; without it, images show as calls
+with no known price. An untrusted project cannot turn the tool on, and an organisation can switch
+it off (`"disable": ["image_generation"]`).
 

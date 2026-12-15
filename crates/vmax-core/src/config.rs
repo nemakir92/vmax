@@ -251,6 +251,8 @@ pub struct Settings {
     pub telemetry: crate::managed::TelemetrySettings,
     /// Per-prompt model rules, fallbacks and budget downshift (see `router.rs`).
     pub router: crate::router::RouterSettings,
+    /// The GenerateImage tool's model, size and price (see `tools/image_gen.rs`).
+    pub image_generation: crate::tools::image_gen::ImageGenSettings,
     /// The organisation's managed policy, when one is deployed.
     #[serde(skip)]
     pub managed: Option<std::sync::Arc<crate::managed::ManagedPolicy>>,
@@ -360,6 +362,7 @@ impl Default for Settings {
             budget: Default::default(),
             telemetry: Default::default(),
             router: Default::default(),
+            image_generation: Default::default(),
             managed: None,
         }
     }
@@ -400,6 +403,7 @@ pub struct SettingsLayer {
     pub budget: Option<crate::budget::BudgetSettings>,
     pub telemetry: Option<crate::managed::TelemetrySettings>,
     pub router: Option<crate::router::RouterSettings>,
+    pub image_generation: Option<crate::tools::image_gen::ImageGenSettings>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -474,6 +478,14 @@ impl Settings {
                 "audit / telemetry / usage_log / budget settings in project files are ignored"
                     .into(),
             );
+        }
+        if let Some(g) = l.image_generation {
+            // Costs money and calls a provider: your settings or a trusted project only.
+            if untrusted_project {
+                warnings.push("ignored image_generation from untrusted project settings".into());
+            } else {
+                self.image_generation = g;
+            }
         }
         if let Some(r) = l.router {
             // Fallbacks can send your prompts (and your money) to other providers, so an

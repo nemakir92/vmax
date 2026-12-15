@@ -50,7 +50,7 @@ V-max refuses to start rather than ignoring it. `vmax policy` shows the policy i
 | `require_sandbox`, `forbid_sandbox_network` | shell commands must run in the OS sandbox, without network |
 | `allowed_providers`, `allowed_models` | every model choice is checked (main, small, subagents, `/model`), with globs |
 | `providers`, `model` | force a gateway definition and a default model |
-| `disable` | any of `browser`, `web`, `mcp`, `hooks`, `cloud`, `daemon`, `eval`, `serve`, `ops` |
+| `disable` | any of `browser`, `web`, `mcp`, `hooks`, `cloud`, `daemon`, `eval`, `serve`, `ops`, `image_generation` |
 | `mcp_allowlist` | only these MCP servers may start |
 | `audit`, `telemetry` | switched on for everyone (see below) |
 | `disable_update_check`, `disable_self_update`, `require_attestation` | how updates are handled |

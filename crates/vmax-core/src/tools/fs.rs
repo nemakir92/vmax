@@ -35,13 +35,14 @@ impl Tool for ReadTool {
         "Read".into()
     }
     fn description(&self) -> String {
-        "Read a file. Returns numbered lines (`  N\\tline`). Use offset/limit for large files. Images (png/jpg/gif/webp) are returned visually. Always read a file before editing it.".into()
+        "Read a file. Returns numbered lines (`  N\\tline`). Use offset/limit for large files. Images (png/jpg/gif/webp) are returned visually. PDFs return their text page by page (`pages` picks pages, e.g. \"1-5\"; at most 20 at a time), with scanned pages shown as images. Always read a file before editing it.".into()
     }
     fn schema(&self) -> Value {
         json!({"type":"object","properties":{
             "file_path":{"type":"string","description":"Absolute or project-relative path"},
             "offset":{"type":"integer","description":"1-based line to start from"},
-            "limit":{"type":"integer","description":"Max lines (default 2000)"}},
+            "limit":{"type":"integer","description":"Max lines (default 2000)"},
+            "pages":{"type":"string","description":"PDF only: pages to read, e.g. \"3\", \"1-5\" or \"2,4,7-9\""}},
             "required":["file_path"]})
     }
     fn kind(&self) -> ToolKind {
@@ -81,6 +82,9 @@ impl Tool for ReadTool {
                     data: B64.encode(&bytes),
                 }],
             };
+        }
+        if super::pdf::is_pdf(&path, &bytes) {
+            return super::pdf::read(&path, bytes, s(&input, "pages"), ctx).await;
         }
         if bytes.iter().take(8000).any(|b| *b == 0) {
             return ToolOutput::err(format!("{} looks like a binary file", path.display()));

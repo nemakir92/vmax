@@ -122,7 +122,7 @@ pub struct ManagedPolicy {
     #[serde(default)]
     pub model: Option<String>,
     /// Features to switch off: "browser", "web" (WebFetch), "mcp", "cloud", "daemon", "hooks",
-    /// "eval", "serve", "ops" ("monitor" is still accepted for "ops").
+    /// "eval", "serve", "ops" ("monitor" is still accepted for "ops"), "image_generation".
     #[serde(default)]
     pub disable: Vec<String>,
     /// When MCP is enabled: only these server names may start (empty = any).
@@ -260,6 +260,9 @@ impl ManagedPolicy {
         }
         if self.disabled("browser") {
             s.permissions.deny.push("Browser".into());
+        }
+        if self.disabled("image_generation") {
+            s.image_generation.model = None;
         }
         if self.disabled("web") {
             s.permissions.deny.push("WebFetch".into());

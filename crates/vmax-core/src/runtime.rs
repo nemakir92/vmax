@@ -436,6 +436,9 @@ pub async fn build(opts: RuntimeOptions) -> Result<Runtime> {
             Err(e) => warnings.push(format!("MCP '{name}': {e}")),
         }
     }
+    if settings.image_generation.model.is_some() {
+        tools.push(Arc::new(crate::tools::image_gen::GenerateImageTool));
+    }
     let resource_servers: Vec<Arc<McpClient>> = mcp_clients
         .iter()
         .filter(|c| c.supports("resources"))

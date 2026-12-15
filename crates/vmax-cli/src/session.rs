@@ -232,6 +232,9 @@ impl Session {
             }
             if let Ok(img) = load_image(&path) {
                 blocks.push(ContentBlock::Image { image: img });
+            } else if let Some(text) = pdf_text(&path) {
+                ctx.mark_read(&path);
+                blocks.push(ContentBlock::Text { text });
             } else if let Ok(text) = std::fs::read_to_string(&path) {
                 if text.len() <= 100_000 {
                     ctx.mark_read(&path);
@@ -834,6 +837,35 @@ impl Session {
         }
         Ok(Flow::Continue)
     }
+}
+
+/// `@file.pdf`: the PDF's text by page, up to 100,000 characters (the Read tool reads the rest,
+/// and shows scanned pages as images).
+fn pdf_text(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    if !vmax_core::tools::pdf::is_pdf(path, &bytes) || bytes.len() > 64 * 1024 * 1024 {
+        return None;
+    }
+    let pages = vmax_core::tools::pdf::extract_sync(&bytes).ok()?;
+    let mut out = format!(
+        "<file path=\"{}\" pages=\"{}\">\n",
+        path.display(),
+        pages.len()
+    );
+    for (i, p) in pages.iter().enumerate() {
+        let chunk = format!("--- page {} ---\n{}\n", i + 1, p.trim());
+        if out.len() + chunk.len() > 100_000 {
+            out.push_str(&format!(
+                "… (pages {}-{} not included: use the Read tool with pages)\n",
+                i + 1,
+                pages.len()
+            ));
+            break;
+        }
+        out.push_str(&chunk);
+    }
+    out.push_str("</file>");
+    Some(out)
 }
 
 fn list_or_none(items: impl Iterator<Item = String>, none: &str) -> String {
