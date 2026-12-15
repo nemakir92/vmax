@@ -6,6 +6,7 @@ mod cloud;
 mod daemon;
 mod eval;
 mod login;
+mod mcp_cmd;
 mod ops;
 mod repl;
 mod serve;
@@ -320,6 +321,11 @@ enum Cmd {
     Audit {
         #[command(subcommand)]
         cmd: AuditCmd,
+    },
+    /// MCP servers: list them, sign in to HTTP servers with OAuth, sign out
+    Mcp {
+        #[command(subcommand)]
+        cmd: mcp_cmd::McpCmd,
     },
     /// Show the organisation policy (managed settings) in force, if any
     Policy,
@@ -834,6 +840,9 @@ async fn real_main(cli: Cli) -> Result<i32> {
             } else {
                 serve::run_ws(*port, allow_origin.clone()).await
             };
+        }
+        Some(Cmd::Mcp { cmd }) => {
+            return mcp_cmd::run(cmd, &cwd).await;
         }
         Some(Cmd::Policy) => {
             match vmax_core::managed::load()? {

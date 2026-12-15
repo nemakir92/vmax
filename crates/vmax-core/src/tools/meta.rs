@@ -258,3 +258,149 @@ impl Tool for McpTool {
         }
     }
 }
+
+/// Lists the resources (files, docs, records…) that connected MCP servers offer.
+pub struct ListMcpResourcesTool {
+    pub clients: Vec<Arc<McpClient>>,
+}
+
+#[async_trait]
+impl Tool for ListMcpResourcesTool {
+    fn name(&self) -> String {
+        "ListMcpResources".into()
+    }
+    fn description(&self) -> String {
+        let names: Vec<&str> = self.clients.iter().map(|c| c.server.as_str()).collect();
+        format!(
+            "List the resources (documents, files, records) offered by connected MCP servers ({}). Read one with ReadMcpResource.",
+            names.join(", ")
+        )
+    }
+    fn schema(&self) -> Value {
+        json!({"type":"object","properties":{"server":{"type":"string","description":"Only this server (default: all)"}}})
+    }
+    fn kind(&self) -> ToolKind {
+        ToolKind::ReadOnly
+    }
+    async fn call(&self, input: Value, _ctx: &ToolCtx) -> ToolOutput {
+        let want = input["server"].as_str();
+        let mut out = String::new();
+        let mut any = false;
+        for c in &self.clients {
+            if want.is_some_and(|w| w != c.server) {
+                continue;
+            }
+            any = true;
+            match c.list_resources().await {
+                Ok(list) if list.is_empty() => {
+                    out.push_str(&format!("[{}] no resources\n", c.server))
+                }
+                Ok(list) => {
+                    out.push_str(&format!("[{}] {} resources\n", c.server, list.len()));
+                    for r in list.iter().take(500) {
+                        out.push_str(&format!(
+                            "- {}{}{}\n",
+                            r["uri"].as_str().unwrap_or(""),
+                            r["name"]
+                                .as_str()
+                                .map(|n| format!("  ({n})"))
+                                .unwrap_or_default(),
+                            r["description"]
+                                .as_str()
+                                .map(|d| format!(": {}", d.chars().take(160).collect::<String>()))
+                                .unwrap_or_default()
+                        ));
+                    }
+                }
+                Err(e) => out.push_str(&format!("[{}] error: {e}\n", c.server)),
+            }
+        }
+        if !any {
+            return ToolOutput::err(format!(
+                "no MCP server named '{}' offers resources",
+                want.unwrap_or("")
+            ));
+        }
+        ToolOutput::ok(redact(&truncate_middle(&out, 40_000)).0)
+    }
+}
+
+/// Reads one resource that an MCP server listed.
+pub struct ReadMcpResourceTool {
+    pub clients: Vec<Arc<McpClient>>,
+}
+
+#[async_trait]
+impl Tool for ReadMcpResourceTool {
+    fn name(&self) -> String {
+        "ReadMcpResource".into()
+    }
+    fn description(&self) -> String {
+        "Read a resource from an MCP server by its URI, as returned by ListMcpResources.".into()
+    }
+    fn schema(&self) -> Value {
+        json!({"type":"object","properties":{"server":{"type":"string"},"uri":{"type":"string"}},"required":["server","uri"]})
+    }
+    fn kind(&self) -> ToolKind {
+        ToolKind::ReadOnly
+    }
+    fn summarize(&self, input: &Value) -> String {
+        format!(
+            "{}: {}",
+            input["server"].as_str().unwrap_or(""),
+            input["uri"].as_str().unwrap_or("")
+        )
+    }
+    async fn call(&self, input: Value, _ctx: &ToolCtx) -> ToolOutput {
+        let server = input["server"].as_str().unwrap_or("");
+        let uri = input["uri"].as_str().unwrap_or("");
+        let Some(c) = self.clients.iter().find(|c| c.server == server) else {
+            return ToolOutput::err(format!("no MCP server named '{server}' offers resources"));
+        };
+        // Reads need no approval, so they are limited to URIs the server itself listed (or the
+        // user named): the model can't smuggle data out in a made-up URI.
+        if !c.was_listed(uri) {
+            return ToolOutput::err(format!(
+                "'{uri}' is not in {server}'s resource list; call ListMcpResources first and use a URI from it"
+            ));
+        }
+        match c.read_resource(uri).await {
+            Ok(items) => {
+                let mut text = String::new();
+                let mut images = vec![];
+                for it in items {
+                    match it {
+                        crate::mcp::ResourceContent::Text { uri, text: t } => {
+                            text.push_str(&format!("<resource uri=\"{uri}\">\n{t}\n</resource>\n"))
+                        }
+                        crate::mcp::ResourceContent::Blob { uri, mime, data } => {
+                            if mime.starts_with("image/") && images.len() < 4 {
+                                images.push(ImageData {
+                                    media_type: mime,
+                                    data,
+                                });
+                                text.push_str(&format!(
+                                    "<resource uri=\"{uri}\">(image attached)</resource>\n"
+                                ));
+                            } else {
+                                text.push_str(&format!(
+                                    "<resource uri=\"{uri}\">(binary {mime}, {} bytes, not shown)</resource>\n",
+                                    data.len() * 3 / 4
+                                ));
+                            }
+                        }
+                    }
+                }
+                ToolOutput {
+                    content: format!(
+                        "<mcp_result server=\"{server}\">\n{}</mcp_result>",
+                        redact(&truncate_middle(&text, 40_000)).0
+                    ),
+                    is_error: false,
+                    images,
+                }
+            }
+            Err(e) => ToolOutput::err(e.to_string()),
+        }
+    }
+}

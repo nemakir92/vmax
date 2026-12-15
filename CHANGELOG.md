@@ -3,6 +3,21 @@
 All notable changes. Versions follow [semantic versioning](https://semver.org); before 1.0, minor
 versions may change behaviour.
 
+## 0.17.0
+**MCP sign-in, resources and prompts**
+- HTTP MCP servers that need an account sign in with OAuth: `vmax mcp login <server>` finds the
+  authorization server, registers V-max as a client when the server allows it, and signs in
+  through the browser with PKCE. Tokens refresh automatically. `vmax mcp list` shows each server
+  and whether you are signed in; `vmax mcp logout` forgets the token. Providers without automatic
+  registration take an `oauth` block (`client_id`, `client_secret_env`, `callback_port`, `scopes`).
+- Tokens are stored like API keys (keychain or `credentials.json`), never shown to the agent, and
+  only sent to the exact URL they were issued for. OAuth endpoints must be HTTPS. Requests to MCP
+  servers do not follow redirects.
+- Resources: servers that offer them give the agent `ListMcpResources` and `ReadMcpResource`
+  (read-only, no approval; only URIs the server listed can be read).
+- Prompts: each server prompt is a slash command, `/mcp__<server>__<prompt> [args]`, listed in
+  `/help`, `/mcp` and completion. `/mcp` also shows resources, prompts and sign-in state.
+
 ## 0.16.0
 **Model router**
 - New `router` setting. `rules` pick the model for each prompt by keywords, prompt length or

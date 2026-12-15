@@ -15,6 +15,7 @@ pub mod instructions;
 pub mod lsp;
 pub mod managed;
 pub mod mcp;
+pub mod mcp_oauth;
 pub mod net;
 pub mod pricing;
 pub mod prompt;

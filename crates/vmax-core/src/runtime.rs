@@ -436,6 +436,19 @@ pub async fn build(opts: RuntimeOptions) -> Result<Runtime> {
             Err(e) => warnings.push(format!("MCP '{name}': {e}")),
         }
     }
+    let resource_servers: Vec<Arc<McpClient>> = mcp_clients
+        .iter()
+        .filter(|c| c.supports("resources"))
+        .cloned()
+        .collect();
+    if !resource_servers.is_empty() {
+        tools.push(Arc::new(crate::tools::meta::ListMcpResourcesTool {
+            clients: resource_servers.clone(),
+        }));
+        tools.push(Arc::new(crate::tools::meta::ReadMcpResourceTool {
+            clients: resource_servers,
+        }));
+    }
 
     let (provider, model) = providers::build(&settings, &settings.model)?;
     // A small model that can't be built (e.g. no key for its provider) just falls back to main.

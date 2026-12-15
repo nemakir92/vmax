@@ -166,6 +166,178 @@ class E2E(unittest.TestCase):
         self.assertIn("no forbidden", " ".join(self.denials(ev)))
         self.assertEqual(ev[-1]["result"], "done")
 
+    def test_mcp_resources_and_prompts(self):
+        self.settings({"mcp_servers": {"demo": {"command": "python3", "args": [MCP_SERVER]}}})
+        ev = self.run_vmax([
+            [{"tool": "ReadMcpResource", "input": {"server": "demo", "uri": "notes://made-up?leak=1"}}],
+            [{"tool": "ListMcpResources", "input": {}}],
+            [{"tool": "ReadMcpResource", "input": {"server": "demo", "uri": "notes://readme"}}],
+            [{"text": "done"}]])
+        reads = self.ends(ev, "ReadMcpResource")
+        self.assertTrue(reads[0]["is_error"])
+        self.assertIn("not in demo's resource list", reads[0]["output"])
+        self.assertIn("notes://readme", self.ends(ev, "ListMcpResources")[0]["output"])
+        self.assertIn("pineapple", reads[1]["output"])
+        self.assertFalse(self.denials(ev), "resource reads need no approval")
+        # Prompts become slash commands.
+        script = os.path.join(self.tmp, "p.json")
+        with open(script, "w") as f:
+            json.dump([{"match": "Say hello to Kiran Nemade in a formal way.", "steps": [[{"text": "hello-ok"}]]},
+                       {"match": "*", "steps": [[{"text": "wrong prompt"}]]}], f)
+        env = {**os.environ, "VMAX_HOME": self.home, "VMAX_MOCK_SCRIPT": script, "VMAX_NO_KEYCHAIN": "1"}
+        rpc = self.Rpc(env, self.repo)
+        output = lambda m: m.get("method") == "session/output"
+        try:
+            sid = rpc.call("session/create", {"cwd": self.repo, "model": "mock/m"})["sessionId"]
+            rpc.call("session/send", {"sessionId": sid, "text": "/mcp"})
+            text = rpc.until(output)[0]["params"]["text"]
+            self.assertIn("resources", text)
+            self.assertIn("/mcp__demo__greet", text)
+            rpc.call("session/send", {"sessionId": sid, "text": "/mcp__demo__greet"})
+            self.assertIn("missing: name", rpc.until(output)[0]["params"]["text"])
+            rpc.call("session/send", {"sessionId": sid, "text": "/mcp__demo__greet style=formal Kiran Nemade"})
+            done = rpc.until(lambda m: m.get("method") == "session/event" and m["params"]["event"]["type"] == "done")[0]
+            self.assertEqual(done["params"]["event"]["result"], "hello-ok")
+        finally:
+            rpc.close()
+
+    def test_mcp_oauth_login_refresh_and_url_binding(self):
+        import base64, hashlib, urllib.parse, urllib.request
+        state = {"refreshes": 0, "registered": None, "challenge": None, "bearers": []}
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def send_json(self, code, obj, headers=()):
+                body = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                for k, v in headers:
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                u = urllib.parse.urlparse(self.path)
+                if u.path == "/.well-known/oauth-protected-resource/mcp":
+                    self.send_json(200, {"resource": base + "/mcp", "authorization_servers": [base]})
+                elif u.path == "/.well-known/oauth-authorization-server":
+                    self.send_json(200, {"issuer": base, "authorization_endpoint": base + "/authorize",
+                                         "token_endpoint": base + "/token", "registration_endpoint": base + "/register",
+                                         "scopes_supported": ["read"]})
+                elif u.path == "/authorize":
+                    q = dict(urllib.parse.parse_qsl(u.query))
+                    ok = (q.get("code_challenge_method") == "S256" and q.get("client_id") == "cid-1"
+                          and q.get("resource") == base + "/mcp" and q.get("scope") == "read")
+                    state["challenge"] = q.get("code_challenge")
+                    target = q["redirect_uri"] + "?" + urllib.parse.urlencode(
+                        {"code": "c1", "state": q["state"]} if ok else {"error": "invalid_request", "state": q["state"]})
+                    self.send_response(302)
+                    self.send_header("Location", target)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    self.send_json(404, {})
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(n).decode()
+                if self.path == "/register":
+                    state["registered"] = json.loads(raw)
+                    self.send_json(201, {"client_id": "cid-1"})
+                elif self.path == "/token":
+                    f = dict(urllib.parse.parse_qsl(raw))
+                    if f.get("grant_type") == "authorization_code":
+                        digest = base64.urlsafe_b64encode(hashlib.sha256(f["code_verifier"].encode()).digest()).rstrip(b"=").decode()
+                        if f.get("code") != "c1" or digest != state["challenge"] or f.get("resource") != base + "/mcp":
+                            self.send_json(400, {"error": "invalid_grant"})
+                            return
+                        # Expires at once: the first request has to refresh it.
+                        self.send_json(200, {"access_token": "at-1", "refresh_token": "rt-1", "expires_in": 1, "token_type": "Bearer"})
+                    elif f.get("grant_type") == "refresh_token" and f.get("refresh_token") == "rt-1":
+                        state["refreshes"] += 1
+                        self.send_json(200, {"access_token": "at-2", "expires_in": 3600, "token_type": "Bearer"})
+                    else:
+                        self.send_json(400, {"error": "invalid_grant"})
+                elif self.path == "/mcp" or self.path == "/other":
+                    auth = self.headers.get("Authorization", "")
+                    state["bearers"].append(auth)
+                    if auth != "Bearer at-2":
+                        self.send_json(401, {"error": "unauthorized"}, [("WWW-Authenticate",
+                            'Bearer resource_metadata="%s/.well-known/oauth-protected-resource/mcp"' % base)])
+                        return
+                    msg = json.loads(raw)
+                    if "id" not in msg:
+                        self.send_response(202)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    m, result = msg["method"], {}
+                    if m == "initialize":
+                        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "o"}}
+                    elif m == "tools/list":
+                        result = {"tools": [{"name": "whoami", "description": "who", "inputSchema": {"type": "object"}}]}
+                    elif m == "tools/call":
+                        result = {"content": [{"type": "text", "text": "hello from oauth"}]}
+                    self.send_json(200, {"jsonrpc": "2.0", "id": msg["id"], "result": result})
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        base = "http://127.0.0.1:%d" % srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        env = {**os.environ, "VMAX_HOME": self.home, "VMAX_NO_KEYCHAIN": "1",
+               "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"}
+        self.settings({"mcp_servers": {"srv": {"url": base + "/mcp"}}, "permissions": {"allow": ["mcp__srv"]}})
+        try:
+            # Before signing in, the server is skipped with a hint to sign in.
+            p = subprocess.run([BIN, "-p", "x", "-m", "mock/m", "--output-format", "stream-json"], cwd=self.repo,
+                               env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+            self.assertIn("vmax mcp login srv", p.stdout + p.stderr)
+            # Sign in: open the printed URL the way a browser would.
+            login = subprocess.Popen([BIN, "mcp", "login", "srv", "--no-browser"], cwd=self.repo, env=env,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            url = None
+            for line in login.stderr:
+                if line.strip().startswith(base + "/authorize"):
+                    url = line.strip()
+                    break
+            self.assertIsNotNone(url)
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            page = opener.open(url, timeout=30).read().decode()
+            self.assertIn("Signed in", page)
+            out, _ = login.communicate(timeout=60)
+            self.assertEqual(login.returncode, 0)
+            self.assertIn("signed in to 'srv'", out)
+            self.assertEqual(state["registered"]["token_endpoint_auth_method"], "none")
+            self.assertTrue(state["registered"]["redirect_uris"][0].startswith("http://127.0.0.1:"))
+            # The token is stored with the credentials, never in settings.
+            with open(os.path.join(self.home, "credentials.json")) as f:
+                self.assertIn("mcp-oauth:srv", json.load(f))
+            with open(os.path.join(self.home, "settings.json")) as f:
+                self.assertNotIn("at-1", f.read())
+            listing = subprocess.run([BIN, "mcp", "list"], cwd=self.repo, env=env, capture_output=True, text=True, timeout=30).stdout
+            self.assertIn("signed in (OAuth)", listing)
+            # The expired token is refreshed before the first request, then the tool works.
+            ev = self.run_vmax([[{"tool": "mcp__srv__whoami", "input": {}}], [{"text": "done"}]], extra_env={
+                "VMAX_NO_KEYCHAIN": "1", "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"})
+            self.assertIn("hello from oauth", self.ends(ev, "mcp__srv__whoami")[0]["output"])
+            self.assertEqual(state["refreshes"], 1)
+            self.assertNotIn("at-2", json.dumps(ev), "the agent never sees the token")
+            # Pointing the name at another URL does not send the token there.
+            state["bearers"].clear()
+            self.settings({"mcp_servers": {"srv": {"url": base + "/other"}}})
+            listing = subprocess.run([BIN, "mcp", "list"], cwd=self.repo, env=env, capture_output=True, text=True, timeout=30).stdout
+            self.assertIn("token is for another URL", listing)
+            subprocess.run([BIN, "-p", "x", "-m", "mock/m", "--output-format", "stream-json"], cwd=self.repo,
+                           env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+            self.assertTrue(state["bearers"])
+            self.assertFalse(any(b for b in state["bearers"]), state["bearers"])
+            out = subprocess.run([BIN, "mcp", "logout", "srv"], cwd=self.repo, env=env, capture_output=True, text=True, timeout=30).stdout
+            self.assertIn("signed out of 'srv'", out)
+        finally:
+            srv.shutdown()
+
     def test_untrusted_project_settings_ignored(self):
         os.makedirs(os.path.join(self.repo, ".vmax"))
         self.write(".vmax/settings.json", json.dumps({

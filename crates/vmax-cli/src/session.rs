@@ -331,6 +331,40 @@ impl Session {
         out
     }
 
+    /// The MCP prompt behind a `/mcp__server__prompt` command.
+    fn mcp_prompt(&self, name: &str) -> Option<(Arc<McpClient>, vmax_core::mcp::McpPromptInfo)> {
+        self.mcp.iter().find_map(|c| {
+            let p = c
+                .prompts
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|p| vmax_core::mcp::prompt_command(&c.server, &p.name) == name)
+                .cloned()?;
+            Some((c.clone(), p))
+        })
+    }
+
+    /// `(command, description)` of every MCP prompt, for /help and completion.
+    pub fn mcp_prompt_commands(&self) -> Vec<(String, String)> {
+        self.mcp
+            .iter()
+            .flat_map(|c| {
+                c.prompts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|p| {
+                        (
+                            vmax_core::mcp::prompt_command(&c.server, &p.name),
+                            format!("[{}] {}", c.server, p.description),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
     fn help_text(&self) -> String {
         let mut s = format!("{BOLD}Commands{RESET}\n");
         for (n, a, d) in COMMANDS {
@@ -341,6 +375,13 @@ impl Session {
             s += &format!("{BOLD}Custom commands{RESET}\n");
             for c in self.extensions.commands.iter() {
                 s += &format!("  {CYAN}/{:<25}{RESET} {}\n", c.name, c.description);
+            }
+        }
+        let prompts = self.mcp_prompt_commands();
+        if !prompts.is_empty() {
+            s += &format!("{BOLD}MCP prompts{RESET}\n");
+            for (n, d) in prompts {
+                s += &format!("  {CYAN}/{n:<25}{RESET} {d}\n");
             }
         }
         s + SHORTCUTS
@@ -722,9 +763,27 @@ impl Session {
                         .iter()
                         .filter(|tl| tl.starts_with(&format!("mcp__{}__", c.server)))
                         .count();
-                    format!("  {} — {n} tools", c.server)
+                    let mut parts = vec![format!("{n} tools")];
+                    if c.supports("resources") {
+                        parts.push("resources".into());
+                    }
+                    let prompts = c.prompts.lock().unwrap().clone();
+                    if !prompts.is_empty() {
+                        parts.push(format!(
+                            "prompts: {}",
+                            prompts
+                                .iter()
+                                .map(|p| format!("/{}", vmax_core::mcp::prompt_command(&c.server, &p.name)))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        ));
+                    }
+                    if c.signed_in() == Some(true) {
+                        parts.push("signed in".into());
+                    }
+                    format!("  {} — {}", c.server, parts.join(" · "))
                 }),
-                "no MCP servers connected",
+                "no MCP servers connected (servers that need a sign-in: `vmax mcp login <server>`)",
             )),
             "permissions" => ui.print(&perms.rules_summary()),
             "allow" => {
@@ -742,6 +801,30 @@ impl Session {
                     p
                 } else if let Some(c) = self.extensions.commands.iter().find(|c| c.name == other) {
                     (expand_command(&c.body, args), false)
+                } else if let Some((client, p)) = self.mcp_prompt(other) {
+                    let typed = match vmax_core::mcp::prompt_args(&p, args) {
+                        Ok(a) => a,
+                        Err(missing) => {
+                            let usage: Vec<String> = p
+                                .arguments
+                                .iter()
+                                .map(|a| if a.required { format!("<{}>", a.name) } else { format!("[{}]", a.name) })
+                                .collect();
+                            ui.print(&format!("{RED}/{other}: {missing}{RESET}  usage: /{other} {}", usage.join(" ")));
+                            return Ok(Flow::Continue);
+                        }
+                    };
+                    match client.get_prompt(&p.name, &typed).await {
+                        Ok(text) if !text.trim().is_empty() => (text, false),
+                        Ok(_) => {
+                            ui.print(&format!("{DIM}/{other}: the server returned an empty prompt{RESET}"));
+                            return Ok(Flow::Continue);
+                        }
+                        Err(e) => {
+                            ui.print(&format!("{RED}/{other}: {e}{RESET}"));
+                            return Ok(Flow::Continue);
+                        }
+                    }
                 } else {
                     ui.print(&format!("{RED}unknown command /{other}{RESET} (try /help)"));
                     return Ok(Flow::Continue);

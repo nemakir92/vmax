@@ -2,7 +2,7 @@
   "name": "vmax",
   "displayName": "V-max",
   "description": "Agentic coding in your editor: streaming chat, side-by-side diff review, plan mode, @-mentions, agent teams \u2014 with any model and an OS sandbox.",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "publisher": "nemakir92",
   "license": "MIT",
   "repository": {

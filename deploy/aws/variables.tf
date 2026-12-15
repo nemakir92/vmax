@@ -68,7 +68,7 @@ variable "require_hd" {
 variable "vmax_version" {
   description = "V-max version to run (its release tag is vmax_release_tag_prefix + this, e.g. v0.13.0)."
   type        = string
-  default     = "0.16.0"
+  default     = "0.17.0"
 }
 
 variable "vmax_release_tag_prefix" {

@@ -16,7 +16,7 @@ Settings are JSON, merged in this order (later wins, except where noted):
 | `permissions` | `mode`, `allow`, `ask`, `deny` rules (e.g. `Bash(npm test:*)`, `Edit(src/**)`, `WebFetch(domain:docs.rs)`), `additional_directories` |
 | `sandbox` | `mode` (`auto`\|`required`\|`off`), `network`, `writable_paths`, `readable_paths` (Windows only: extra folders the sandbox may read, such as toolchains; defaults cover `~/.cargo`, `~/.rustup`, `~/go`, `~/.dotnet`, `~/scoop`, `~/AppData/Local/Programs`, `~/AppData/Roaming/npm` and `~/.gitconfig`) |
 | `hooks` | lifecycle hooks: `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, `SubagentStop`, `PreCompact` |
-| `mcp_servers` | MCP servers (stdio `command`/`args`/`env`, or `url`/`headers`) |
+| `mcp_servers` | MCP servers (stdio `command`/`args`/`env`, or `url`/`headers`/`oauth`); see [MCP sign-in, resources and prompts](#mcp-sign-in-resources-and-prompts) |
 | `checks` | commands run after edits: `{name, command, paths, when: "before_finish"\|"after_edit", timeout_secs}` |
 | `lsp`, `lsp_servers`, `lsp_wait_ms` | language servers for diagnostics and the `Lsp` tool |
 | `browser` | `path` to Chrome/Chromium/Edge, `allowed_hosts` (private-network hosts the Browser tool may open) |
@@ -69,3 +69,52 @@ optional; `/router` shows what is in effect.
 logged with the model that was actually used, and priced at that model's rate in `/usage`. Every
 routed model must pass the organisation's model allow-list, and an untrusted project cannot set
 `router` (fallbacks could send your prompts to another provider).
+
+## MCP sign-in, resources and prompts
+
+**Signing in.** HTTP MCP servers that need an account (Linear, Atlassian, Sentry, Notion and
+others) use OAuth. Add the server by URL, then sign in once:
+
+```json
+"mcp_servers": { "linear": { "url": "https://mcp.linear.app/mcp" } }
+```
+
+```
+vmax mcp login linear     # opens the browser; --no-browser prints the link instead
+vmax mcp list             # servers and whether you are signed in
+vmax mcp logout linear
+```
+
+V-max finds the server's authorization server (protected-resource and authorization-server
+metadata), registers itself as a client when the server allows that, and signs in with PKCE
+through a one-time listener on `127.0.0.1`. Access tokens are refreshed automatically. When a
+token can no longer be refreshed, the session says which `vmax mcp login` to run.
+
+For a provider without automatic client registration, register an OAuth app with it yourself
+(redirect URI `http://127.0.0.1:<port>/callback`) and add:
+
+```json
+"oauth": { "client_id": "abc123", "client_secret_env": "LINEAR_CLIENT_SECRET", "callback_port": 8976, "scopes": ["read"] }
+```
+
+A server with its own `Authorization` header (for example a personal access token from
+`${GITHUB_TOKEN}`) uses that header instead of OAuth.
+
+Tokens are kept like API keys: in the OS keychain, or in `~/.vmax/credentials.json` (mode
+`0600`), never in settings. The agent cannot read them, and they are only ever sent to the exact
+URL they were issued for. Pointing a server name at another URL does not send its token there.
+OAuth endpoints must use HTTPS (plain HTTP only on `127.0.0.1`), and requests to MCP servers do not
+follow redirects.
+
+**Resources.** When a server offers resources (documents, files, records), the agent gets two
+tools: `ListMcpResources` and `ReadMcpResource`. They are read-only and need no approval, so
+`ReadMcpResource` only reads URIs that the server itself listed in this session.
+
+**Prompts.** A server's prompts become slash commands named `/mcp__<server>__<prompt>`, listed
+in `/help`, `/mcp` and command completion. Arguments are given by name (`style=formal`) or in
+order; the last one takes the rest of the line:
+
+```
+/mcp__github__review_pr pr=42 focus on error handling
+```
+

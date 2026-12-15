@@ -837,6 +837,9 @@ impl App {
         for c in &self.session.extensions.commands {
             v.push((c.name.clone(), String::new(), c.description.clone()));
         }
+        for (n, d) in self.session.mcp_prompt_commands() {
+            v.push((n, String::new(), d));
+        }
         v
     }
 

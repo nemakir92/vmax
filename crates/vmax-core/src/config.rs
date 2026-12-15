@@ -193,6 +193,9 @@ pub enum McpServerConfig {
         url: String,
         #[serde(default)]
         headers: BTreeMap<String, String>,
+        /// OAuth client settings; servers that answer 401 sign in without them too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oauth: Option<crate::mcp_oauth::McpOAuthSettings>,
     },
 }
 
