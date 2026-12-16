@@ -233,6 +233,13 @@ server with the firewall from the AWS setup (`deploy/aws/files/vmax-firewall`, n
 the sandboxes' cgroup), programs in sandboxes can't go around the proxy; the admin page shows
 whether this is enforced.
 
+## Background tasks
+
+People can hand work to an agent that runs on its own, in its own copy of a project and on its own
+branch, and answer its questions on a task board (`/tasks`). Tasks run in sandboxes like everyone's
+own, and the scheduler limits how many run at once (`tasks` in `server.json`). See
+[background tasks](tasks.md).
+
 ## API
 
 Programs, CI jobs and SDKs use the server through API v1 (`/api/v1`), with API keys people make

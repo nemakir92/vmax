@@ -22,6 +22,7 @@ pub mod keys;
 pub mod runner;
 pub mod sandbox;
 pub mod sso;
+pub mod tasks;
 mod web;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -167,6 +168,29 @@ pub struct ServerConfig {
     /// or a postgres:// URL. `VMAX_SERVER_DATABASE_URL` overrides it, so the password can stay
     /// out of this file.
     pub database: Option<String>,
+    /// Background tasks: each runs in its own sandbox, on its own branch.
+    pub tasks: TasksCfg,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TasksCfg {
+    /// Most tasks running at once on this server; more wait in the queue.
+    pub max_parallel: usize,
+    /// A task still working after this long is stopped.
+    pub max_minutes: u64,
+    /// A task waiting this long for an answer (an approval) is stopped.
+    pub input_wait_minutes: u64,
+}
+
+impl Default for TasksCfg {
+    fn default() -> Self {
+        TasksCfg {
+            max_parallel: 4,
+            max_minutes: 60,
+            input_wait_minutes: 60,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -222,6 +246,7 @@ impl Default for ServerConfig {
             disk_gb: 20,
             database: None,
             profile: "selfhost".into(),
+            tasks: TasksCfg::default(),
         }
     }
 }
@@ -293,6 +318,8 @@ pub struct AppState {
     pub started: i64,
     pub origin_secret: Option<(String, String)>,
     pub stopping: std::sync::atomic::AtomicBool,
+    /// Background tasks running now, and the queue's wake-up.
+    pub tasks: tasks::Tasks,
 }
 
 pub struct CliPending {
@@ -368,36 +395,35 @@ impl AppState {
             bail!("viewers can read what is shared with them but can't start sessions");
         }
         let rs = self.runtime_settings(&user.org);
-        let providers = self.sandbox_providers();
         self.runners
-            .ensure(
-                &user.org,
-                user.id,
-                &user.username,
-                runner::Launch {
-                    data: &self.data,
-                    vmax_bin: &self.vmax_bin,
-                    sandbox: &self.cfg.sandbox,
-                    gateway_base: &self.gateway_base,
-                    providers,
-                    default_model: &rs.default_model,
-                    policy_json: &rs.policy,
-                    max_runners: self.cfg.max_runners,
-                    org_max_runners: self.org_limits(&user.org).sandboxes.map(|n| n as usize),
-                    git_hosts: &self.cfg.git_hosts,
-                    egress_port: self.egress_on.then_some(self.cfg.egress_port),
-                    quota: (&self.cfg.quota_command, self.cfg.disk_gb),
-                    identity: (
-                        if user.name.is_empty() {
-                            user.username.clone()
-                        } else {
-                            user.name.clone()
-                        },
-                        user.username.contains('@').then(|| user.username.clone()),
-                    ),
-                },
-            )
+            .ensure(&user.org, user.id, &user.username, self.launch(user, &rs))
             .await
+    }
+
+    /// What a sandbox of this person's starts with.
+    pub fn launch<'a>(&'a self, user: &db::User, rs: &'a RuntimeSettings) -> runner::Launch<'a> {
+        runner::Launch {
+            data: &self.data,
+            vmax_bin: &self.vmax_bin,
+            sandbox: &self.cfg.sandbox,
+            gateway_base: &self.gateway_base,
+            providers: self.sandbox_providers(),
+            default_model: &rs.default_model,
+            policy_json: &rs.policy,
+            max_runners: self.cfg.max_runners,
+            org_max_runners: self.org_limits(&user.org).sandboxes.map(|n| n as usize),
+            git_hosts: &self.cfg.git_hosts,
+            egress_port: self.egress_on.then_some(self.cfg.egress_port),
+            quota: (&self.cfg.quota_command, self.cfg.disk_gb),
+            identity: (
+                if user.name.is_empty() {
+                    user.username.clone()
+                } else {
+                    user.name.clone()
+                },
+                user.username.contains('@').then(|| user.username.clone()),
+            ),
+        }
     }
 
     pub fn link(&self, path: &str) -> String {
@@ -412,7 +438,12 @@ pub async fn stop_machine(st: &AppState) {
     if st.stopping.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    for r in st.runners.all() {
+    for r in st
+        .runners
+        .all()
+        .into_iter()
+        .chain(st.runners.task_runners())
+    {
         r.stop();
     }
     tokio::time::sleep(std::time::Duration::from_secs(6)).await;
@@ -619,6 +650,9 @@ pub enum OrgCmd {
         /// Monthly spend on its own keys at the organisation level, in USD ("none" = no limit)
         #[arg(long)]
         budget: Option<String>,
+        /// Background tasks it may run at once (0 = no limit beyond the server's)
+        #[arg(long)]
+        tasks: Option<u64>,
     },
     /// Create an organisation and a sign-up link for its first admin (who becomes its owner)
     Create {
@@ -636,12 +670,16 @@ pub enum OrgCmd {
 /// Sandboxes an organisation may run at once in the saas profile unless the operator set another
 /// limit.
 pub const SAAS_DEFAULT_SANDBOXES: u64 = 5;
+/// Tasks an organisation may run at once in the saas profile unless the operator set another
+/// limit.
+pub const SAAS_DEFAULT_TASKS: u64 = 2;
 
 /// Limits the server operator sets on an organisation (`vmax server org limits`); its admins
 /// can't change them. None = no limit.
 pub struct OrgLimits {
     pub sandboxes: Option<u64>,
     pub budget_usd: Option<f64>,
+    pub tasks: Option<u64>,
 }
 
 impl AppState {
@@ -661,9 +699,16 @@ pub fn org_limits(db: &db::Db, cfg: &ServerConfig, org: &db::OrgScope) -> OrgLim
         .setting(org, "limit_budget_usd")
         .and_then(|v| v.as_f64())
         .filter(|b| *b >= 0.0);
+    let tasks = match db.setting(org, "limit_tasks") {
+        Some(Value::Number(n)) => n.as_u64().filter(|n| *n > 0),
+        Some(_) => None,
+        None if cfg.profile == "saas" => Some(SAAS_DEFAULT_TASKS),
+        None => None,
+    };
     OrgLimits {
         sandboxes,
         budget_usd,
+        tasks,
     }
 }
 
@@ -960,6 +1005,7 @@ pub async fn run(cmd: ServerCmd, data: PathBuf) -> Result<i32> {
             slug,
             sandboxes,
             budget,
+            tasks,
         }) => {
             let cfg = ServerConfig::load(&data)?;
             let db = open_db(&data)?;
@@ -981,12 +1027,17 @@ pub async fn run(cmd: ServerCmd, data: PathBuf) -> Result<i32> {
                 db.set_setting(&org, "limit_budget_usd", &v)?;
                 db.log(&org, "cli", "limit-changed", "budget", &b);
             }
+            if let Some(n) = tasks {
+                db.set_setting(&org, "limit_tasks", &json!(n))?;
+                db.log(&org, "cli", "limit-changed", "tasks", &n.to_string());
+            }
             let l = org_limits(&*db, &cfg, &org);
             println!(
-                "{slug}: sandboxes {}, monthly budget {}",
+                "{slug}: sandboxes {}, tasks at once {}, monthly budget {}",
                 l.sandboxes
                     .map(|n| n.to_string())
                     .unwrap_or("unlimited".into()),
+                l.tasks.map(|n| n.to_string()).unwrap_or("unlimited".into()),
                 l.budget_usd
                     .map(|b| format!("${b:.2}"))
                     .unwrap_or("unlimited".into())
@@ -1178,6 +1229,7 @@ async fn start(data: PathBuf, allow_no_sandbox: bool, allow_root: bool) -> Resul
         started: db::now(),
         origin_secret,
         stopping: std::sync::atomic::AtomicBool::new(false),
+        tasks: tasks::Tasks::default(),
         cfg,
         data,
         db,
@@ -1199,6 +1251,8 @@ async fn start(data: PathBuf, allow_no_sandbox: bool, allow_root: bool) -> Resul
     if let Some(l) = egress_listener {
         tokio::spawn(egress::serve(st.clone(), l));
     }
+    tasks::after_restart(&*st.db);
+    tokio::spawn(tasks::scheduler(st.clone()));
     if let Some(is) = st.cfg.idle_stop.clone() {
         let s = st.clone();
         tokio::spawn(async move {
@@ -1208,6 +1262,7 @@ async fn start(data: PathBuf, allow_no_sandbox: bool, allow_root: bool) -> Resul
                 let now = db::now();
                 let last = s.last_activity.load(std::sync::atomic::Ordering::Relaxed);
                 if s.runners.all().is_empty()
+                    && s.tasks.running() == 0
                     && now - last > (is.after_minutes.max(1) * 60) as i64
                     && now - s.started > (is.min_uptime_minutes * 60) as i64
                 {

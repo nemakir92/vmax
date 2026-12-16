@@ -67,7 +67,7 @@ revoke every key on the admin page (API keys tab) or with `GET /api/v1/api-keys?
   is `not_found`, the same as an id that doesn't exist.
 - **Lists**: `{"data": [...], "next_cursor": "…"}`. Pass `?limit=` (1–100, default 50) and
   `?cursor=<next_cursor>` for the next page; `next_cursor` is null on the last page.
-- **Idempotency**: send `Idempotency-Key` when starting a session. Repeating the request with the
+- **Idempotency**: send `Idempotency-Key` when starting a session or a task. Repeating the request with the
   same key within 24 hours returns the first answer (with `Idempotent-Replayed: true`) instead of
   starting a second session.
 - **Rate limits**: 120 requests a minute per credential (bursts up to 120). Every answer carries
@@ -83,6 +83,7 @@ revoke every key on the admin page (API keys tab) or with `GET /api/v1/api-keys?
 | You | `GET /me` | read |
 | Projects | `GET /projects` (yours and shared with you; `?all=true` every project, admin), `POST /projects`, `GET`/`PATCH`/`DELETE /projects/{id}`, `GET /projects/{id}/files?q=` | read / run |
 | Sessions | `POST /projects/{id}/sessions`, `GET /sessions` (`?project_id=`), `GET`/`PATCH`/`DELETE /sessions/{id}`, `POST /sessions/{id}/messages`, `POST /sessions/{id}/interrupt`, `GET /sessions/{id}/events`, `POST /sessions/{id}/approvals/{request}` | read / run |
+| Tasks | `POST /projects/{id}/tasks`, `GET /tasks` (`?project_id=`, `?status=`), `GET /tasks/{id}`, `GET /tasks/{id}/log?after=`, `GET /tasks/{id}/events`, `GET /tasks/{id}/diff`, `POST /tasks/{id}/messages`, `POST /tasks/{id}/approvals/{request}`, `POST /tasks/{id}/cancel`, `DELETE /tasks/{id}?delete_branch=` ([background tasks](tasks.md)) | read / run |
 | Usage | `GET /usage?days=` (yours; with admin also the organisation's) | read |
 | API keys | `GET /api-keys`, `POST /api-keys` (browser only), `DELETE /api-keys/{id}` | read |
 | Administration | `GET /members`, `PATCH /members/{id}`, `GET`/`POST /invites`, `DELETE /invites/{id}`, `GET`/`POST /teams`, `PATCH`/`DELETE /teams/{id}`, `GET /provider-keys`, `PUT`/`DELETE /provider-keys/{provider}`, `GET`/`PUT /policy`, `GET /audit-log` | admin |

@@ -316,9 +316,10 @@
     put($("tab-settings"), 
       h("div", { class: "panel grid2" }, h("h2", {}, "Organisation"),
         h("label", {}, "Name, shown to everyone in it", orgName),
-        (data.limits && (data.limits.sandboxes != null || data.limits.budget_usd != null))
+        (data.limits && (data.limits.sandboxes != null || data.limits.budget_usd != null || data.limits.tasks != null))
           ? h("p", { class: "muted note" }, "Limits set by the server's operator: " +
               (data.limits.sandboxes != null ? data.limits.sandboxes + " sessions running at once" : "no session limit") + ", " +
+              (data.limits.tasks != null ? data.limits.tasks + " background tasks at once" : "no task limit") + ", " +
               (data.limits.budget_usd != null ? "$" + data.limits.budget_usd.toFixed(2) + " a month on the organisation's keys" : "no monthly limit") + ".")
           : null),
       h("div", { class: "panel grid2" }, h("h2", {}, "Defaults"),

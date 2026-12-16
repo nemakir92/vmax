@@ -310,12 +310,12 @@ class Tenants(unittest.TestCase):
     def test_operator_limits_on_an_organisation(self):
         ben = self.invite(self.zed, "ben")
         _, p = ben.req("POST", "/api/v1/projects", {"name": "ben-app"})
-        out = self.vmax("org", "limits", "beta", "--sandboxes", "1", "--budget", "25").stdout
-        self.assertIn("beta: sandboxes 1, monthly budget $25.00", out)
+        out = self.vmax("org", "limits", "beta", "--sandboxes", "1", "--budget", "25", "--tasks", "3").stdout
+        self.assertIn("beta: sandboxes 1, tasks at once 3, monthly budget $25.00", out)
         try:
             # Its admins see the limits but can't change them.
             _, pol = self.zed.req("GET", "/api/v1/policy")
-            self.assertEqual(pol["limits"], {"sandboxes": 1, "budget_usd": 25.0})
+            self.assertEqual(pol["limits"], {"sandboxes": 1, "budget_usd": 25.0, "tasks": 3})
             self.zed.req("PUT", "/api/v1/policy", {"limits": {"sandboxes": 99}, "limit_sandboxes": 99})
             self.assertEqual(self.zed.req("GET", "/api/v1/policy")[1]["limits"]["sandboxes"], 1)
             # One sandbox at a time for the organisation; other organisations are unaffected.
@@ -329,8 +329,9 @@ class Tenants(unittest.TestCase):
             st, r = self.ana.req("POST", f"/api/v1/projects/{self.pa}/sessions", {})
             self.assertNotEqual(st, 503, r)
         finally:
-            self.vmax("org", "limits", "beta", "--sandboxes", "0", "--budget", "none")
-        self.assertIn("sandboxes unlimited, monthly budget unlimited", self.vmax("org", "limits", "beta").stdout)
+            self.vmax("org", "limits", "beta", "--sandboxes", "0", "--budget", "none", "--tasks", "0")
+        self.assertIn("sandboxes unlimited, tasks at once unlimited, monthly budget unlimited",
+                      self.vmax("org", "limits", "beta").stdout)
 
     def test_operator_commands(self):
         out = self.vmax("org", "list").stdout

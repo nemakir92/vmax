@@ -37,6 +37,11 @@ impl OrgScope {
     fn checked(id: String) -> OrgScope {
         OrgScope(id)
     }
+
+    #[cfg(test)]
+    pub fn checked_for_tests(id: &str) -> OrgScope {
+        OrgScope(id.to_string())
+    }
 }
 
 pub fn now() -> i64 {
@@ -328,6 +333,56 @@ pub struct Call<'a> {
 }
 
 /// A conversation title from its first message: whitespace folded, at most 80 characters.
+/// A background task: an agent run in its own copy of a project, on its own branch (K5).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Task {
+    pub id: String,
+    pub project_id: String,
+    /// The project's folder name.
+    pub project: String,
+    pub user_id: i64,
+    pub username: String,
+    pub title: String,
+    pub prompt: String,
+    pub model: Option<String>,
+    /// The permission mode it runs in.
+    pub mode: String,
+    /// queued, running, needs_input, done, failed or stopped.
+    pub status: String,
+    pub branch: String,
+    /// The commit the branch started from.
+    pub base: Option<String>,
+    pub head: Option<String>,
+    pub session_id: Option<String>,
+    /// A follow-up waiting for the task's next run.
+    pub next_message: Option<String>,
+    /// The agent's last reply.
+    pub result: Option<String>,
+    pub error: Option<String>,
+    /// What changed, as JSON: {commits, files, insertions, deletions}.
+    pub changes: Option<String>,
+    pub cost_usd: f64,
+    pub created: i64,
+    pub started: Option<i64>,
+    pub finished: Option<i64>,
+}
+
+pub const TASK_STATUSES: [&str; 6] = [
+    "queued",
+    "running",
+    "needs_input",
+    "done",
+    "failed",
+    "stopped",
+];
+
+impl Task {
+    /// Still to run or running: the sandbox, or a place in the queue, is taken.
+    pub fn active(&self) -> bool {
+        matches!(self.status.as_str(), "queued" | "running" | "needs_input")
+    }
+}
+
 pub fn title_from(text: &str) -> String {
     text.split_whitespace()
         .collect::<Vec<_>>()
@@ -527,6 +582,21 @@ pub trait Store: Send + Sync {
     fn delete_project(&self, s: &OrgScope, id: &str) -> Result<bool>;
     /// The conversations held in a project: [{id, title, user, created, updated}].
     fn project_conversations(&self, s: &OrgScope, project: &str) -> Result<Vec<Value>>;
+
+    // ── tasks ──
+
+    /// Adds a task to a project of its creator's in this organisation.
+    fn create_task(&self, s: &OrgScope, t: &Task) -> Result<()>;
+    fn task(&self, s: &OrgScope, id: &str) -> Result<Option<Task>>;
+    /// The organisation's tasks, newest first (callers filter by who may read them).
+    fn tasks(&self, s: &OrgScope) -> Result<Vec<Task>>;
+    /// Saves what a run changes (status, commits, result, cost, times). False if it is gone.
+    fn save_task(&self, s: &OrgScope, t: &Task) -> Result<bool>;
+    fn delete_task(&self, s: &OrgScope, id: &str) -> Result<bool>;
+    /// Every queued task on the server, oldest first, with its organisation (for the scheduler).
+    fn queued_tasks(&self) -> Result<Vec<(OrgScope, Task)>>;
+    /// After a restart: tasks that were running are stopped with this message.
+    fn stop_unfinished_tasks(&self, message: &str) -> Result<usize>;
 
     // ── API keys ──
 

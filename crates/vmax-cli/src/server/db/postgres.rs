@@ -17,7 +17,7 @@
 use super::{
     new_id, now, sqlite::check_setting_key, sqlite::check_slug, sqlite::org_name, team_name,
     title_from, valid_id, valid_username, Account, ApiKey, Call, Invite, MemberPatch, Org,
-    OrgScope, Project, ProjectPatch, SealedKey, Store, Team, User,
+    OrgScope, Project, ProjectPatch, SealedKey, Store, Task, Team, User,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
@@ -30,7 +30,7 @@ use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, Config, Row};
 
 /// Numbered migrations; each runs once, in order, in its own transaction.
-const MIGRATIONS: [(i32, &str); 3] = [(1, V1), (2, V2), (3, V3)];
+const MIGRATIONS: [(i32, &str); 4] = [(1, V1), (2, V2), (3, V3), (4, V4)];
 
 /// Tables whose rows belong to one organisation (row-level security on `org_id`).
 const ORG_TABLES: [&str; 8] = [
@@ -203,6 +203,35 @@ CREATE TABLE api_keys (
 CREATE INDEX api_keys_org ON api_keys(org_id, user_id);
 "#;
 
+/// Background tasks (K5).
+const V4: &str = r#"
+CREATE TABLE tasks (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  model TEXT,
+  mode TEXT NOT NULL,
+  status TEXT NOT NULL,
+  branch TEXT NOT NULL,
+  base TEXT,
+  head TEXT,
+  session_id TEXT,
+  next_message TEXT,
+  result TEXT,
+  error TEXT,
+  changes TEXT,
+  cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
+  created BIGINT NOT NULL,
+  started BIGINT,
+  finished BIGINT
+);
+CREATE INDEX tasks_org ON tasks(org_id, created);
+CREATE INDEX tasks_status ON tasks(status, created);
+"#;
+
 /// Tables added by each migration that need row-level security on `org_id`.
 const V2_ORG_TABLES: [&str; 3] = ["teams", "team_members", "projects"];
 
@@ -231,6 +260,38 @@ fn project_from(r: &Row) -> Project {
         repo_url: r.get(6),
         default_branch: r.get(7),
         created: r.get(8),
+    }
+}
+
+const TASK: &str = "SELECT t.id, t.project_id, p.name, t.user_id, u.username, t.title, t.prompt, t.model, \
+                    t.mode, t.status, t.branch, t.base, t.head, t.session_id, t.next_message, t.result, \
+                    t.error, t.changes, t.cost_usd, t.created, t.started, t.finished, t.org_id \
+                    FROM tasks t JOIN projects p ON p.id = t.project_id JOIN users u ON u.id = t.user_id";
+
+fn task_from(r: &Row) -> Task {
+    Task {
+        id: r.get(0),
+        project_id: r.get(1),
+        project: r.get(2),
+        user_id: r.get(3),
+        username: r.get(4),
+        title: r.get(5),
+        prompt: r.get(6),
+        model: r.get(7),
+        mode: r.get(8),
+        status: r.get(9),
+        branch: r.get(10),
+        base: r.get(11),
+        head: r.get(12),
+        session_id: r.get(13),
+        next_message: r.get(14),
+        result: r.get(15),
+        error: r.get(16),
+        changes: r.get(17),
+        cost_usd: r.get(18),
+        created: r.get(19),
+        started: r.get(20),
+        finished: r.get(21),
     }
 }
 
@@ -518,6 +579,9 @@ impl Postgres {
                 }
                 if v == 3 {
                     c.batch_execute(&rls("api_keys", "org_id")).await?;
+                }
+                if v == 4 {
+                    c.batch_execute(&rls("tasks", "org_id")).await?;
                 }
                 c.execute(
                     "INSERT INTO vmax_schema(version, applied) VALUES($1, $2)",
@@ -1681,6 +1745,90 @@ impl Store for Postgres {
     }
 
     // ── API keys ──
+
+    // ── tasks ──
+
+    fn create_task(&self, s: &OrgScope, t: &Task) -> Result<()> {
+        let n = self.exec(
+            Mode::Org(s),
+            "INSERT INTO tasks(id, org_id, project_id, user_id, title, prompt, model, mode, status, branch, \
+             next_message, created) \
+             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12 WHERE EXISTS \
+               (SELECT 1 FROM projects WHERE org_id=$2 AND id=$3 AND owner_id=$4) AND EXISTS \
+               (SELECT 1 FROM memberships WHERE org_id=$2 AND user_id=$4 AND active)",
+            &[&t.id, &s.id(), &t.project_id, &t.user_id, &t.title, &t.prompt, &t.model, &t.mode,
+              &t.status, &t.branch, &t.next_message, &t.created],
+        )?;
+        if n == 0 {
+            bail!("no such project");
+        }
+        Ok(())
+    }
+
+    fn task(&self, s: &OrgScope, id: &str) -> Result<Option<Task>> {
+        self.run(Mode::Org(s), async |c| {
+            Ok(c.query_opt(
+                &format!("{TASK} WHERE t.org_id=$1 AND t.id=$2"),
+                &[&s.id(), &id],
+            )
+            .await?
+            .as_ref()
+            .map(task_from))
+        })
+    }
+
+    fn tasks(&self, s: &OrgScope) -> Result<Vec<Task>> {
+        self.run(Mode::Org(s), async |c| {
+            Ok(c.query(
+                &format!("{TASK} WHERE t.org_id=$1 ORDER BY t.created DESC, t.id LIMIT 2000"),
+                &[&s.id()],
+            )
+            .await?
+            .iter()
+            .map(task_from)
+            .collect())
+        })
+    }
+
+    fn save_task(&self, s: &OrgScope, t: &Task) -> Result<bool> {
+        Ok(self.exec(
+            Mode::Org(s),
+            "UPDATE tasks SET title=$3, status=$4, base=$5, head=$6, session_id=$7, next_message=$8, \
+             result=$9, error=$10, changes=$11, cost_usd=$12, started=$13, finished=$14 \
+             WHERE org_id=$1 AND id=$2",
+            &[&s.id(), &t.id, &t.title, &t.status, &t.base, &t.head, &t.session_id, &t.next_message,
+              &t.result, &t.error, &t.changes, &t.cost_usd, &t.started, &t.finished],
+        )? > 0)
+    }
+
+    fn delete_task(&self, s: &OrgScope, id: &str) -> Result<bool> {
+        Ok(self.exec(
+            Mode::Org(s),
+            "DELETE FROM tasks WHERE org_id=$1 AND id=$2",
+            &[&s.id(), &id],
+        )? > 0)
+    }
+
+    fn queued_tasks(&self) -> Result<Vec<(OrgScope, Task)>> {
+        self.run(Mode::Global, async |c| {
+            Ok(c.query(
+                &format!("{TASK} WHERE t.status='queued' ORDER BY t.created, t.id LIMIT 500"),
+                &[],
+            )
+            .await?
+            .iter()
+            .map(|r| (OrgScope::checked(r.get(22)), task_from(r)))
+            .collect())
+        })
+    }
+
+    fn stop_unfinished_tasks(&self, message: &str) -> Result<usize> {
+        Ok(self.exec(
+            Mode::Global,
+            "UPDATE tasks SET status='stopped', error=$1, finished=$2 WHERE status IN ('running','needs_input')",
+            &[&message, &now()],
+        )? as usize)
+    }
 
     fn create_api_key(
         &self,

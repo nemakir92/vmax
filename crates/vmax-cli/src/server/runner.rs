@@ -102,6 +102,14 @@ pub fn sandbox_cwd(project: &str) -> String {
     }
 }
 
+/// Where task runs keep their copies of projects, inside the person's workspace.
+pub const TASKS_DIR: &str = ".vmax-tasks";
+
+/// A task's working folder inside its sandbox.
+pub fn task_cwd(task: &str) -> String {
+    format!("/work/{TASKS_DIR}/{task}")
+}
+
 fn project_of(cwd: &str) -> String {
     cwd.strip_prefix("/work")
         .unwrap_or("")
@@ -117,6 +125,8 @@ pub struct Runner {
     pub org: OrgScope,
     pub user: i64,
     pub username: String,
+    /// The task this sandbox runs, if it is a task run's.
+    pub task: Option<String>,
     pub started: i64,
     pub last_activity: AtomicI64,
     stdin: mpsc::UnboundedSender<String>,
@@ -285,6 +295,11 @@ impl Runner {
                         }
                     }
                 }
+                if let Some(t) = &self.task {
+                    // A task run works only in its own copy of the project.
+                    p["cwd"] = json!(task_cwd(t));
+                    return Ok(());
+                }
                 let project = p["project"].as_str().unwrap_or("").to_string();
                 // A folder someone works in is a project of theirs.
                 if !project.is_empty() {
@@ -305,6 +320,10 @@ impl Runner {
                 let text = p["text"].as_str().unwrap_or("");
                 let sid = p["sessionId"].as_str().unwrap_or("");
                 // A conversation is listed once something is said in it.
+                if self.task.is_some() {
+                    // A task's conversation is the task's, not one of the person's sessions.
+                    return Ok(());
+                }
                 let project = self.sessions.lock().unwrap().get(sid).cloned();
                 if let Some(project) = project {
                     if !sid.starts_with("ephemeral-") {
@@ -393,6 +412,11 @@ impl Runner {
         self.pending.lock().unwrap().get(request).cloned()
     }
 
+    /// Every unanswered request.
+    pub fn pending_requests(&self) -> Vec<Value> {
+        self.pending.lock().unwrap().values().cloned().collect()
+    }
+
     pub fn stop(&self) {
         let _ = self
             .stdin
@@ -409,6 +433,8 @@ impl Runner {
 
 pub struct Runners {
     map: Mutex<HashMap<i64, Arc<Runner>>>,
+    /// task id → its sandbox
+    tasks: Mutex<HashMap<String, Arc<Runner>>>,
     /// gateway token hash → (organisation, user)
     tokens: Mutex<HashMap<String, (OrgScope, i64)>>,
     starting: tokio::sync::Mutex<()>,
@@ -441,6 +467,7 @@ impl Runners {
     pub fn new(cgroup: Option<PathBuf>, backend: Arc<dyn RunnerBackend>) -> Runners {
         Runners {
             map: Mutex::default(),
+            tasks: Mutex::default(),
             tokens: Mutex::default(),
             starting: tokio::sync::Mutex::new(()),
             cgroup,
@@ -533,6 +560,110 @@ impl Runners {
                 );
             }
         }
+        let r = self.spawn(org, user, username, &l, None).await?;
+        self.map.lock().unwrap().insert(user, r.clone());
+        Ok(r)
+    }
+
+    /// A task run's own sandbox: the person's workspace and home, its own process (or
+    /// container) and gateway token. Limits on task runs are the scheduler's.
+    pub async fn start_task(
+        self: &Arc<Self>,
+        org: &OrgScope,
+        user: i64,
+        username: &str,
+        task: &str,
+        l: Launch<'_>,
+    ) -> Result<Arc<Runner>> {
+        let _g = self.starting.lock().await;
+        if self.task(task).is_some() {
+            bail!("this task is already running");
+        }
+        let r = self.spawn(org, user, username, &l, Some(task)).await?;
+        self.tasks
+            .lock()
+            .unwrap()
+            .insert(task.to_string(), r.clone());
+        Ok(r)
+    }
+
+    /// The sandbox of a running task.
+    pub fn task(&self, task: &str) -> Option<Arc<Runner>> {
+        self.tasks
+            .lock()
+            .unwrap()
+            .get(task)
+            .filter(|r| r.alive())
+            .cloned()
+    }
+
+    /// Every task sandbox that is running.
+    pub fn task_runners(&self) -> Vec<Arc<Runner>> {
+        self.tasks
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|r| r.alive())
+            .cloned()
+            .collect()
+    }
+
+    /// Runs `vmax <args>` once in a fresh sandbox of the person's (the same folders, policy and
+    /// limits as their own), and returns (success, stdout, stderr). The server never runs Git in
+    /// a workspace itself: a repository's own settings could make Git run its commands.
+    pub async fn run_once(
+        &self,
+        org: &OrgScope,
+        user: i64,
+        username: &str,
+        l: &Launch<'_>,
+        args: Vec<String>,
+        timeout: std::time::Duration,
+    ) -> Result<(bool, String, String)> {
+        let label = format!("x{}", crypto::token()[..10].to_lowercase());
+        // A token nobody recognises: one-off commands get no model or Git access.
+        let token = format!("vgw-{}", crypto::token());
+        let (dirs, policy_file, gitconfig) = self.prepare(org, user, l, &token, &label)?;
+        let (mut cmd, name) = self.backend.command(&SandboxSpec {
+            org,
+            user,
+            username,
+            dirs: &dirs,
+            vmax_bin: l.vmax_bin,
+            policy: &policy_file,
+            gitconfig: &gitconfig,
+            token: &token,
+            gateway_base: l.gateway_base,
+            egress_port: None,
+            label,
+            args,
+        })?;
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("starting the sandbox ({})", self.backend.name()))?;
+        let out = tokio::time::timeout(timeout, child.wait_with_output()).await;
+        let _ = std::fs::remove_file(&gitconfig);
+        let b = self.backend.clone();
+        let _ = tokio::task::spawn_blocking(move || b.stop(&name)).await;
+        let out =
+            out.map_err(|_| anyhow!("the command took longer than {}s", timeout.as_secs()))??;
+        let text = |b: &[u8]| String::from_utf8_lossy(b).to_string();
+        Ok((out.status.success(), text(&out.stdout), text(&out.stderr)))
+    }
+
+    /// Folders, settings, policy and Git settings for a sandbox of the person's.
+    fn prepare(
+        &self,
+        org: &OrgScope,
+        user: i64,
+        l: &Launch<'_>,
+        token: &str,
+        label: &str,
+    ) -> Result<(UserDirs, PathBuf, PathBuf)> {
         let dirs = user_dirs(l.data, user);
         std::fs::create_dir_all(&dirs.work)?;
         std::fs::create_dir_all(&dirs.home)?;
@@ -558,39 +689,59 @@ impl Runners {
             // Read by the sandboxed process (same OS user); not secret.
             let _ = std::fs::set_permissions(&policy_file, std::fs::Permissions::from_mode(0o644));
         }
-
-        if let Some((cmd, args)) = l.quota.0.split_first() {
-            let st = std::process::Command::new(cmd)
-                .args(args)
-                .arg(user.to_string())
-                .arg(&dirs.work)
-                .arg(&dirs.home)
-                .arg(l.quota.1.to_string())
-                .status();
-            if !st.map(|s| s.success()).unwrap_or(false) {
-                eprintln!("vmax server: setting the disk limit for {username} failed");
-            }
-        }
-        let token = format!("vgw-{}", crypto::token());
-        let token_hash = crypto::token_hash(&token);
         // Git settings for this sandbox (read-only inside): GitHub/GitLab via the Git proxy.
-        let gitconfig = l
-            .data
-            .join("runtime")
-            .join(format!("user-{user}.gitconfig"));
-        std::fs::create_dir_all(gitconfig.parent().unwrap())?;
+        // One file per sandbox: each holds that sandbox's own token.
+        let gitconfig = l.data.join("runtime").join(if label == format!("u{user}") {
+            format!("user-{user}.gitconfig")
+        } else {
+            format!("user-{user}-{label}.gitconfig")
+        });
         crypto::write_private(
             &gitconfig,
             super::git::sandbox_gitconfig(
                 l.git_hosts,
                 l.gateway_base,
-                &token,
+                token,
                 &l.identity.0,
                 l.identity.1.as_deref(),
             )
             .as_bytes(),
         )?;
         self.backend.prepare(&dirs, &[&policy_file, &gitconfig])?;
+        Ok((dirs, policy_file, gitconfig))
+    }
+
+    /// Starts a session sandbox: the person's own (`task` None) or a task run's.
+    async fn spawn(
+        self: &Arc<Self>,
+        org: &OrgScope,
+        user: i64,
+        username: &str,
+        l: &Launch<'_>,
+        task: Option<&str>,
+    ) -> Result<Arc<Runner>> {
+        let label = match task {
+            Some(t) => format!("t{t}"),
+            None => format!("u{user}"),
+        };
+        if task.is_none() {
+            if let Some((cmd, args)) = l.quota.0.split_first() {
+                let dirs = user_dirs(l.data, user);
+                let st = std::process::Command::new(cmd)
+                    .args(args)
+                    .arg(user.to_string())
+                    .arg(&dirs.work)
+                    .arg(&dirs.home)
+                    .arg(l.quota.1.to_string())
+                    .status();
+                if !st.map(|s| s.success()).unwrap_or(false) {
+                    eprintln!("vmax server: setting the disk limit for {username} failed");
+                }
+            }
+        }
+        let token = format!("vgw-{}", crypto::token());
+        let token_hash = crypto::token_hash(&token);
+        let (dirs, policy_file, gitconfig) = self.prepare(org, user, l, &token, &label)?;
         let (mut cmd, sandbox_name) = self.backend.command(&SandboxSpec {
             org,
             user,
@@ -602,7 +753,11 @@ impl Runners {
             token: &token,
             gateway_base: l.gateway_base,
             egress_port: l.egress_port,
+            label,
+            args: SandboxSpec::serve(),
         })?;
+        // A task run shares the person's cgroup with their own sandbox: their limits hold for
+        // everything they run together.
         let cg = if self.backend.host_cgroup() {
             self.cgroup
                 .as_ref()
@@ -635,11 +790,18 @@ impl Runners {
                 });
             }
         }
-        rotate_log(&dirs.log);
+        let log_path = match task {
+            Some(t) => l.data.join("tasks").join(format!("{t}.log")),
+            None => dirs.log.clone(),
+        };
+        if let Some(parent) = log_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        rotate_log(&log_path);
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&dirs.log)?;
+            .open(&log_path)?;
         cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(log)
@@ -656,6 +818,7 @@ impl Runners {
             org: org.clone(),
             user,
             username: username.to_string(),
+            task: task.map(String::from),
             started: now(),
             last_activity: AtomicI64::new(now()),
             stdin: in_tx,
@@ -688,6 +851,7 @@ impl Runners {
             }
         });
         let (r3, me, cg2) = (r.clone(), self.clone(), cg.clone());
+        let own_gitconfig = task.is_some().then(|| gitconfig.clone());
         tokio::spawn(async move {
             let status = tokio::select! {
                 s = child.wait() => s.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string()),
@@ -700,17 +864,29 @@ impl Runners {
                 let _ = tokio::task::spawn_blocking(move || b.stop(&name)).await;
             }
             me.tokens.lock().unwrap().remove(&r3.token_hash);
-            {
-                let mut m = me.map.lock().unwrap();
-                if m.get(&r3.user)
-                    .map(|x| Arc::ptr_eq(x, &r3))
-                    .unwrap_or(false)
-                {
-                    m.remove(&r3.user);
+            match &r3.task {
+                Some(t) => {
+                    let mut m = me.tasks.lock().unwrap();
+                    if m.get(t).map(|x| Arc::ptr_eq(x, &r3)).unwrap_or(false) {
+                        m.remove(t);
+                    }
                 }
+                None => {
+                    let mut m = me.map.lock().unwrap();
+                    if m.get(&r3.user)
+                        .map(|x| Arc::ptr_eq(x, &r3))
+                        .unwrap_or(false)
+                    {
+                        m.remove(&r3.user);
+                    }
+                }
+            }
+            if let Some(g) = own_gitconfig {
+                let _ = std::fs::remove_file(g);
             }
             r3.broadcast(&json!({"jsonrpc": "2.0", "method": "server/runnerStopped", "params": {"reason": status}}));
             r3.conns.lock().unwrap().clear();
+            // The person's cgroup stays while another of their sandboxes is in it.
             if let Some(c) = cg2 {
                 let _ = std::fs::remove_dir(c);
             }
@@ -719,7 +895,6 @@ impl Runners {
             .lock()
             .unwrap()
             .insert(token_hash, (org.clone(), user));
-        self.map.lock().unwrap().insert(user, r.clone());
         Ok(r)
     }
 }
@@ -919,6 +1094,7 @@ mod tests {
             org,
             user: 1,
             username: "ana".into(),
+            task: None,
             started: 0,
             last_activity: AtomicI64::new(0),
             stdin: tx,

@@ -547,12 +547,89 @@ fn api_keys(db: &Db) {
         .all(|k| k.name != "ci2"));
 }
 
+/// Tasks belong to a project of their creator's, stay in their organisation, and the scheduler
+/// sees every organisation's queue.
+fn tasks(db: &Db) {
+    let a = db.home_org().unwrap();
+    let b = db.create_org("Tasks B", "tasks-b").unwrap();
+    let tia = db.create_user(&a, "tia", "", "member", "h", "org").unwrap();
+    let tom = db.create_user(&a, "tom", "", "member", "h", "org").unwrap();
+    let bo = db
+        .create_user(&b, "bo-tasks", "", "member", "h", "org")
+        .unwrap();
+    let pa = db.ensure_project(&a, tia, "site").unwrap();
+    let pb = db.ensure_project(&b, bo, "api").unwrap();
+    let new_task = |id: &str, project: &str, user: i64| Task {
+        id: id.into(),
+        project_id: project.into(),
+        user_id: user,
+        title: "Fix the footer".into(),
+        prompt: "Fix the footer".into(),
+        mode: "accept-edits".into(),
+        status: "queued".into(),
+        branch: format!("vmax/task-{id}"),
+        created: now(),
+        ..Default::default()
+    };
+    let ta = new_task("ta1", &pa.id, tia);
+    db.create_task(&a, &ta).unwrap();
+    // Only in a project of one's own, in the same organisation.
+    assert!(db.create_task(&a, &new_task("ta2", &pa.id, tom)).is_err());
+    assert!(db.create_task(&a, &new_task("ta3", &pb.id, tia)).is_err());
+    assert!(db.create_task(&b, &new_task("ta4", &pa.id, tia)).is_err());
+    db.create_task(&b, &new_task("tb1", &pb.id, bo)).unwrap();
+    let got = db.task(&a, "ta1").unwrap().unwrap();
+    assert_eq!(
+        (
+            got.project.as_str(),
+            got.username.as_str(),
+            got.status.as_str()
+        ),
+        ("site", "tia", "queued")
+    );
+    // Another organisation sees nothing of it, and can't change or delete it.
+    assert!(db.task(&b, "ta1").unwrap().is_none());
+    assert!(db.tasks(&b).unwrap().iter().all(|t| t.id != "ta1"));
+    let mut hijack = got.clone();
+    hijack.status = "done".into();
+    assert!(!db.save_task(&b, &hijack).unwrap());
+    assert!(!db.delete_task(&b, "ta1").unwrap());
+    // The scheduler sees both queues, each with its organisation.
+    let q = db.queued_tasks().unwrap();
+    assert!(q.iter().any(|(o, t)| t.id == "ta1" && o == &a));
+    assert!(q.iter().any(|(o, t)| t.id == "tb1" && o == &b));
+    // A run saves what it did.
+    let mut t = got;
+    t.status = "running".into();
+    t.base = Some("abc1234".into());
+    t.started = Some(now());
+    assert!(db.save_task(&a, &t).unwrap());
+    assert!(db
+        .queued_tasks()
+        .unwrap()
+        .iter()
+        .all(|(_, t)| t.id != "ta1"));
+    // A restart stops what was running, in every organisation.
+    assert!(db.stop_unfinished_tasks("the server restarted").unwrap() >= 1);
+    let t = db.task(&a, "ta1").unwrap().unwrap();
+    assert_eq!(t.status, "stopped");
+    assert_eq!(t.error.as_deref(), Some("the server restarted"));
+    assert_eq!(t.base.as_deref(), Some("abc1234"));
+    assert!(db.tasks(&a).unwrap().iter().any(|t| t.id == "ta1"));
+    // Removing the project's record removes its tasks.
+    assert!(db.delete_project(&b, &pb.id).unwrap());
+    assert!(db.task(&b, "tb1").unwrap().is_none());
+    assert!(db.delete_task(&a, "ta1").unwrap());
+    assert!(db.task(&a, "ta1").unwrap().is_none());
+}
+
 pub(crate) fn suite(db: &Db) {
     one_org(db);
     api_keys(db);
     projects_and_teams(db);
     data_keys(db);
     two_orgs(db);
+    tasks(db);
 }
 
 #[test]
@@ -563,7 +640,7 @@ fn sqlite_store() {
     // Reopening is a no-op.
     drop(db);
     let db = sqlite::Sqlite::open(&d.path().join("t.db")).unwrap();
-    assert_eq!(db.user_count().unwrap(), 10);
+    assert_eq!(db.user_count().unwrap(), 13);
 }
 
 #[test]
@@ -602,7 +679,7 @@ fn postgres_store() {
     // Opening again runs no migration twice.
     drop(db);
     let db = postgres::Postgres::open(&url).unwrap();
-    assert_eq!(db.user_count().unwrap(), 10);
+    assert_eq!(db.user_count().unwrap(), 13);
 }
 
 #[test]

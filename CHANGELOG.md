@@ -3,6 +3,30 @@
 All notable changes. Versions follow [semantic versioning](https://semver.org); before 1.0, minor
 versions may change behaviour.
 
+## 0.24.0
+**V-max Server: background tasks and the task board (Project K, step 5)**
+- Tasks: an agent works on its own, in its own copy of a project (a Git worktree in
+  `.vmax-tasks/` of the person's workspace) on a new branch `vmax/task-…`, in a sandbox of its own
+  with the person's limits, budget and policy. Their own checkout and sessions aren't touched.
+  When the agent finishes, what it left uncommitted is committed on the branch. See
+  [docs/tasks.md](docs/tasks.md).
+- The task board (`/tasks`, linked from the web app): Waiting for you, Running, Queued, Done,
+  Stopped or failed. Answer approvals and plans on the card, follow up (the task runs again in the
+  same copy and conversation), read what it did, see the diff, stop it, remove it with or without
+  its branch. Live updates as it works.
+- Tasks in API v1: `POST /projects/{id}/tasks`, `GET /tasks`, `GET /tasks/{id}`, `/log`,
+  `/events` (server-sent events), `/diff`, `POST /tasks/{id}/messages`, `/approvals/{request}`,
+  `/cancel`, `DELETE /tasks/{id}`. Teammates read tasks in projects shared with them; only the
+  author changes one; admins can stop any.
+- A scheduler runs queued tasks when there is room: `tasks.max_parallel` (4), `max_minutes` (60)
+  and `input_wait_minutes` (60) in `server.json`; `vmax server org limits <slug> --tasks N` limits
+  an organisation (2 by default in the saas profile). After a restart, tasks that were running are
+  marked stopped; a message continues them.
+- Git for tasks runs inside the person's sandbox (`vmax task-git`), never in the server, since a
+  repository's settings can make Git run commands.
+- Storage: schema 4 adds `tasks` (row-level security on Postgres). Upgrades run by themselves.
+- Disabling a member stops their running tasks.
+
 ## 0.23.0
 **V-max Server: Docker sandboxes, docker compose, the saas profile (Project K, step 4)**
 - A runner interface (`server/sandbox.rs`) with three backends: bubblewrap, Docker and none

@@ -13,6 +13,7 @@ mod review;
 mod serve;
 mod server;
 mod session;
+mod task_git;
 mod term;
 mod tracker;
 mod tui;
@@ -307,6 +308,12 @@ enum Cmd {
         /// Browser origins allowed to connect (e.g. tauri://localhost)
         #[arg(long = "allow-origin")]
         allow_origin: Vec<String>,
+    },
+    /// The Git steps of a V-max Server task run (run by the server inside a sandbox)
+    #[command(name = "task-git", hide = true)]
+    TaskGit {
+        #[command(subcommand)]
+        op: task_git::Op,
     },
     /// Delegate a task to a disposable container (result: a branch or pull request)
     Cloud {
@@ -843,6 +850,9 @@ async fn real_main(cli: Cli) -> Result<i32> {
             } else {
                 serve::run_ws(*port, allow_origin.clone()).await
             };
+        }
+        Some(Cmd::TaskGit { op }) => {
+            return Ok(task_git::run(op));
         }
         Some(Cmd::Review(args)) => {
             return review::run(&cli, args, cwd).await;

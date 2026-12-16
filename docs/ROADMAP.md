@@ -92,6 +92,16 @@ foundations in four releases:
 | K3 (v0.22) | API v1 with API keys and scopes, sessions with live events, an OpenAPI description; the web app moves onto it | Shipped |
 | K4 (v0.23) | Runner interface with a Docker runner on an internal network, `docker compose` install with published images, `saas` profile with per-organisation limits | Shipped |
 
+Phase 2 builds the experiences on those foundations:
+
+| Release | Contents | Status |
+|---|---|---|
+| K5 (v0.24) | Background tasks: each in its own sandbox and Git worktree, on its own branch; a task board in the web app with approvals, follow-ups, diffs and logs; tasks in API v1; per-organisation task limits | Shipped |
+| K6 | TypeScript SDK for API v1 (projects, sessions, tasks, live events) | Planned |
+| K7 | JetBrains plugin on `vmax serve` and `vmax login --server` | Planned |
+| K8 | Team dashboard: an organisation's tasks, sessions, spend and waiting approvals in one place | Planned |
+| K9 | Workspace in the browser: files, editor and terminal next to the chat | Planned |
+
 ## Phase 2: richer local agent
 * ~~Streaming responses~~ (shipped in v0.5). ~~Extended thinking / reasoning-effort controls~~ (shipped in v0.8).
 * ~~Mid-run steering~~ — shipped with agent teams: the prompt stays live and messages are delivered at the agent's next step.

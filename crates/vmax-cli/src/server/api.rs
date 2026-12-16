@@ -18,10 +18,10 @@
 //! `Idempotency-Key` header on session starts; a rate limit per credential with `RateLimit-*`
 //! headers. [`ROUTES`] lists every endpoint; the OpenAPI description is generated from it.
 
-use super::db::{ApiKey, Project, ProjectPatch, User};
+use super::db::{ApiKey, Project, ProjectPatch, Task, User};
 use super::runner::{Client, Policy, Runner};
 use super::web::{self, ApiError};
-use super::{crypto, AppState};
+use super::{crypto, tasks, AppState};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -127,6 +127,36 @@ pub const ROUTES: &[Route] = &[
           ("feedback", "string", "Approvals: why (optional)"),
           ("mode", "string", "Plans: accept-edits, default, or null to keep planning"),
           ("yes", "boolean", "Confirmations")]),
+    // tasks
+    route!("post", "/projects/{id}/tasks", "run", "tasks",
+        "Queue a background task in your project: an agent run in its own copy, on its own branch",
+        &[("prompt", "string", "What to do"),
+          ("title", "string", "A short name (optional; taken from the prompt)"),
+          ("model", "string", "provider/model (optional)"),
+          ("permission_mode", "string", "default, accept-edits or plan, as the organisation allows (default accept-edits)")]),
+    route!("get", "/tasks", "read", "tasks", "Tasks in your projects and in projects shared with you, newest first",
+        &[], &[("project_id", "string", "Only this project's tasks"),
+               ("status", "string", "queued, running, needs_input, done, failed or stopped"),
+               ("limit", "integer", "Items per page, 1–100 (default 50)"),
+               ("cursor", "string", "`next_cursor` from the previous page")]),
+    route!("get", "/tasks/{id}", "read", "tasks", "A task: status, branch, what changed, the agent's last reply, open requests"),
+    route!("get", "/tasks/{id}/log", "read", "tasks", "What the agent said and did, in order",
+        &[], &[("after", "integer", "Only entries after this number (`n`)")]),
+    route!("get", "/tasks/{id}/events", "read", "tasks",
+        "Live events (server-sent events) while it runs: task/status, task/log, session/event, task/end"),
+    route!("get", "/tasks/{id}/diff", "read", "tasks", "The task's changes as a unified diff (base…branch)"),
+    route!("post", "/tasks/{id}/messages", "run", "tasks",
+        "Follow up on a finished task: it runs again with this message, in the same copy and conversation",
+        &[("text", "string", "The message")]),
+    route!("post", "/tasks/{id}/approvals/{request}", "run", "tasks",
+        "Answer an approval, plan or confirmation request of a waiting task",
+        &[("decision", "string", "Approvals: once, always or deny"),
+          ("feedback", "string", "Approvals: why (optional)"),
+          ("mode", "string", "Plans: accept-edits, default, or null to keep planning"),
+          ("yes", "boolean", "Confirmations")]),
+    route!("post", "/tasks/{id}/cancel", "run", "tasks", "Stop a queued or running task (its work so far stays on the branch)"),
+    route!("delete", "/tasks/{id}", "run", "tasks", "Remove a task that isn't running, and its copy of the project",
+        &[], &[("delete_branch", "boolean", "Also delete its branch")]),
     // usage
     route!("get", "/usage", "read", "usage",
         "Your spend and budget; with the admin scope also the organisation's by person, model and day",
@@ -195,6 +225,15 @@ pub fn router() -> Router<Arc<AppState>> {
             "/api/v1/sessions/{id}/approvals/{request}",
             post(session_answer),
         )
+        .route("/api/v1/projects/{id}/tasks", post(create_task))
+        .route("/api/v1/tasks", get(list_tasks))
+        .route("/api/v1/tasks/{id}", get(task_get).delete(task_delete))
+        .route("/api/v1/tasks/{id}/log", get(task_log))
+        .route("/api/v1/tasks/{id}/events", get(task_events))
+        .route("/api/v1/tasks/{id}/diff", get(task_diff))
+        .route("/api/v1/tasks/{id}/messages", post(task_message))
+        .route("/api/v1/tasks/{id}/approvals/{request}", post(task_answer))
+        .route("/api/v1/tasks/{id}/cancel", post(task_cancel))
         .route("/api/v1/usage", get(usage))
         .route("/api/v1/api-keys", get(api_keys).post(create_api_key))
         .route("/api/v1/api-keys/{id}", delete(drop_api_key))
@@ -1143,7 +1182,14 @@ async fn session_answer(
         .pending_request(&request)
         .filter(|n| n["params"]["sessionId"] == json!(id))
         .ok_or_else(|| E::not_found("request"))?;
-    let (method, params) = match n["method"].as_str().unwrap_or("") {
+    let (method, params) = answer_for(&n, &request, &b)?;
+    rpc(&st, &c, &r, method, params).await?;
+    ok(json!({"answered": true}))
+}
+
+/// The answer to an approval, plan or confirmation request, from an API body.
+fn answer_for(n: &Value, request: &str, b: &Value) -> Result<(&'static str, Value), E> {
+    Ok(match n["method"].as_str().unwrap_or("") {
         "approval/request" => {
             let d = b["decision"].as_str().unwrap_or("");
             if !matches!(d, "once" | "always" | "deny") {
@@ -1169,9 +1215,7 @@ async fn session_answer(
             ("confirm/respond", json!({"requestId": request, "yes": y}))
         }
         _ => return Err(E::not_found("request")),
-    };
-    rpc(&st, &c, &r, method, params).await?;
-    ok(json!({"answered": true}))
+    })
 }
 
 async fn session_events(
@@ -1216,6 +1260,421 @@ async fn session_events(
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response())
+}
+
+// ───────────────────────────── tasks ─────────────────────────────
+
+/// Most tasks one member may have queued or running at once.
+const MAX_ACTIVE_TASKS: usize = 50;
+
+/// A task in a project the caller may read.
+fn readable_task(st: &AppState, c: &Caller, id: &str) -> Result<Task, E> {
+    task_for(st, c, id, false)
+}
+
+/// A task in a project the caller may read, or (`as_admin`, with the admin scope) any task of
+/// the organisation.
+fn task_for(st: &AppState, c: &Caller, id: &str, as_admin: bool) -> Result<Task, E> {
+    if !super::db::valid_id(id) {
+        return Err(E::not_found("task"));
+    }
+    let t = st
+        .db
+        .task(&c.user.org, id)?
+        .ok_or_else(|| E::not_found("task"))?;
+    let admin = as_admin && c.user.is_admin() && c.scopes.admin;
+    web::readable_project(st, &c.user, &t.project_id, admin).map_err(|_| E::not_found("task"))?;
+    Ok(t)
+}
+
+/// A task the caller made (the run scope is needed to change it).
+fn own_task(st: &AppState, c: &Caller, id: &str) -> Result<Task, E> {
+    let t = readable_task(st, c, id)?;
+    if t.user_id != c.user.id {
+        return Err(E::forbidden(
+            "only the person who made the task can do that",
+        ));
+    }
+    c.need("run")?;
+    Ok(t)
+}
+
+fn task_out(st: &AppState, t: &Task, c: &Caller) -> Value {
+    let mut v = tasks::task_json(st, t);
+    v["can_manage"] = json!(t.user_id == c.user.id && c.scopes.run);
+    v
+}
+
+async fn create_task(
+    State(st): St,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Body(b): Body,
+) -> R {
+    let c = auth(&st, &headers, "run")?;
+    if !c.user.can_run() {
+        return Err(E::forbidden("viewers can't run tasks"));
+    }
+    let idem = idempotency(&headers, &c)?;
+    if let Some(k) = &idem {
+        if let Some(r) = recall(k) {
+            return Ok(r);
+        }
+    }
+    let p = own_project(&st, &c, &id)?;
+    let dir = super::runner::user_dirs(&st.data, c.user.id)
+        .work
+        .join(&p.name);
+    if super::runner::is_link(&dir) || !dir.is_dir() {
+        return Err(E::conflict("the project's folder doesn't exist yet"));
+    }
+    let prompt = b["prompt"].as_str().unwrap_or("").trim().to_string();
+    if prompt.is_empty() {
+        return Err(E::bad("prompt is empty"));
+    }
+    if prompt.len() > 100_000 {
+        return Err(E::bad("prompt is too long (at most 100,000 characters)"));
+    }
+    let title = match b["title"].as_str().map(str::trim) {
+        Some(t) if !t.is_empty() => super::db::title_from(t),
+        _ => super::db::title_from(&prompt),
+    };
+    let pol = policy(&st, &c.user);
+    let model = match b["model"].as_str().map(str::trim).filter(|m| !m.is_empty()) {
+        Some(m) => {
+            let (prov, model) = vmax_core::config::Settings::provider_and_model(m);
+            if !super::gateway::model_allowed(&pol.allowed_models, &prov, &model) {
+                return Err(E::bad(format!(
+                    "the model {m} is not allowed on this server"
+                )));
+            }
+            Some(m.to_string())
+        }
+        None => None,
+    };
+    let allowed = |m: &str| pol.allowed_modes.iter().any(|a| a == m);
+    let mode = match b["permission_mode"].as_str() {
+        Some(m) if allowed(m) => m.to_string(),
+        Some(m) => {
+            return Err(E::bad(format!(
+                "the permission mode '{m}' is not allowed on this server"
+            )))
+        }
+        None if allowed("accept-edits") => "accept-edits".into(),
+        None => pol
+            .allowed_modes
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "default".into()),
+    };
+    let active = st
+        .db
+        .tasks(&c.user.org)?
+        .iter()
+        .filter(|t| t.user_id == c.user.id && t.active())
+        .count();
+    if active >= MAX_ACTIVE_TASKS {
+        return Err(E::conflict(format!(
+            "you have {active} tasks queued or running; wait for some to finish"
+        )));
+    }
+    let id = super::db::new_id();
+    let t = Task {
+        branch: tasks::branch_for(&id),
+        id,
+        project_id: p.id.clone(),
+        project: p.name.clone(),
+        user_id: c.user.id,
+        username: c.user.username.clone(),
+        title,
+        prompt,
+        model,
+        mode,
+        status: "queued".into(),
+        created: super::db::now(),
+        ..Default::default()
+    };
+    st.db.create_task(&c.user.org, &t)?;
+    st.db.log(
+        &c.user.org,
+        &c.user.username,
+        "task-created",
+        &t.title,
+        &t.id,
+    );
+    st.tasks.wake();
+    let out = task_out(&st, &t, &c);
+    if let Some(k) = &idem {
+        remember(k, StatusCode::CREATED, &out);
+    }
+    created(out)
+}
+
+async fn list_tasks(State(st): St, headers: HeaderMap, Query(q): Q) -> R {
+    let c = auth(&st, &headers, "read")?;
+    let u = &c.user;
+    if let Some(s) = q.get("status") {
+        if !super::db::TASK_STATUSES.contains(&s.as_str()) {
+            return Err(E::bad(
+                "status must be queued, running, needs_input, done, failed or stopped",
+            ));
+        }
+    }
+    let teams = st.db.teams_of(&u.org, u.id)?;
+    let readable: HashMap<String, bool> = st
+        .db
+        .projects(&u.org)?
+        .into_iter()
+        .map(|p| {
+            let r = p.owner == u.id || p.readable_by(u, &teams);
+            (p.id, r)
+        })
+        .collect();
+    let items: Vec<Value> = st
+        .db
+        .tasks(&u.org)?
+        .iter()
+        .filter(|t| readable.get(&t.project_id).copied().unwrap_or(false))
+        .filter(|t| {
+            q.get("project_id")
+                .map(|p| p == &t.project_id)
+                .unwrap_or(true)
+        })
+        .filter(|t| q.get("status").map(|s| s == &t.status).unwrap_or(true))
+        .map(|t| task_out(&st, t, &c))
+        .collect();
+    ok(page(items, &q)?)
+}
+
+async fn task_get(State(st): St, headers: HeaderMap, Path(id): Path<String>) -> R {
+    let c = auth(&st, &headers, "read")?;
+    let t = readable_task(&st, &c, &id)?;
+    ok(task_out(&st, &t, &c))
+}
+
+async fn task_log(State(st): St, headers: HeaderMap, Path(id): Path<String>, Query(q): Q) -> R {
+    let c = auth(&st, &headers, "read")?;
+    let t = readable_task(&st, &c, &id)?;
+    let after: u64 = match q.get("after") {
+        None => 0,
+        Some(a) => a.parse().map_err(|_| E::bad("after must be a number"))?,
+    };
+    let data = tasks::read_log(&st.data, &t.id, after, 500);
+    let last = data.last().and_then(|v| v["n"].as_u64()).unwrap_or(after);
+    ok(json!({"data": data, "after": last, "running": t.active()}))
+}
+
+async fn task_events(State(st): St, headers: HeaderMap, Path(id): Path<String>) -> R {
+    let c = auth(&st, &headers, "read")?;
+    let t = readable_task(&st, &c, &id)?;
+    let first = Event::default()
+        .event("task/status")
+        .data(task_out(&st, &t, &c).to_string());
+    let org = c.user.org.clone();
+    /// Where a follower is: the first event to send, waiting for a queued task to start,
+    /// following a running one, or done.
+    enum Follow {
+        First(Event),
+        Waiting,
+        Following(tokio::sync::broadcast::Receiver<(String, Value)>),
+        Done,
+    }
+    let stream = futures::stream::unfold(Follow::First(first), move |state| {
+        let st = st.clone();
+        let (org, id) = (org.clone(), t.id.clone());
+        async move {
+            let mut state = state;
+            loop {
+                match state {
+                    Follow::First(ev) => {
+                        return Some((Ok::<_, std::convert::Infallible>(ev), Follow::Waiting))
+                    }
+                    Follow::Done => return None,
+                    Follow::Waiting => {
+                        if let Some(l) = st.tasks.live(&id) {
+                            state = Follow::Following(l.events.subscribe());
+                            continue;
+                        }
+                        // Not running: still queued (wait), or over (end).
+                        match st.db.task(&org, &id).ok().flatten() {
+                            Some(t) if t.active() => {
+                                tokio::time::sleep(Duration::from_millis(400)).await;
+                            }
+                            _ => {
+                                let ev = Event::default().event("task/end").data("{}");
+                                return Some((Ok(ev), Follow::Done));
+                            }
+                        }
+                    }
+                    Follow::Following(mut rx) => match rx.recv().await {
+                        Ok((name, data)) => {
+                            let end = name == "task/end";
+                            let ev = Event::default().event(name).data(data.to_string());
+                            let next = if end {
+                                Follow::Done
+                            } else {
+                                Follow::Following(rx)
+                            };
+                            return Some((Ok(ev), next));
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            state = Follow::Following(rx);
+                        }
+                        Err(_) => state = Follow::Waiting,
+                    },
+                }
+            }
+        }
+    });
+    Ok(Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response())
+}
+
+/// The member a task runs as (Git steps run in their sandbox).
+fn task_owner(st: &AppState, c: &Caller, t: &Task) -> Result<User, E> {
+    st.db
+        .user(&c.user.org, t.user_id)?
+        .ok_or_else(|| E::conflict("the task's author is no longer a member"))
+}
+
+async fn task_diff(State(st): St, headers: HeaderMap, Path(id): Path<String>) -> R {
+    let c = auth(&st, &headers, "read")?;
+    let t = readable_task(&st, &c, &id)?;
+    let Some(base) = t.base.clone() else {
+        return Err(E::conflict("the task hasn't started yet"));
+    };
+    let owner = task_owner(&st, &c, &t)?;
+    let v = tasks::git_step(
+        &st,
+        &owner,
+        &[
+            "diff",
+            "--project",
+            &t.project,
+            "--branch",
+            &t.branch,
+            "--base",
+            &base,
+        ],
+    )
+    .await
+    .map_err(|e| E::conflict(format!("{e:#}")))?;
+    ok(json!({"diff": v["diff"], "truncated": v["truncated"], "base": base, "branch": t.branch}))
+}
+
+async fn task_message(
+    State(st): St,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Body(b): Body,
+) -> R {
+    let c = auth(&st, &headers, "run")?;
+    let mut t = own_task(&st, &c, &id)?;
+    let text = b["text"].as_str().unwrap_or("").trim().to_string();
+    if text.is_empty() {
+        return Err(E::bad("text is empty"));
+    }
+    if text.len() > 100_000 {
+        return Err(E::bad("text is too long"));
+    }
+    if t.active() {
+        return Err(E::conflict(
+            "the task is still queued or running; answer its requests or wait for it to finish",
+        ));
+    }
+    t.next_message = Some(text);
+    t.status = "queued".into();
+    t.error = None;
+    if !st.db.save_task(&c.user.org, &t)? {
+        return Err(E::not_found("task"));
+    }
+    st.tasks.wake();
+    Ok((StatusCode::ACCEPTED, Json(task_out(&st, &t, &c))).into_response())
+}
+
+async fn task_answer(
+    State(st): St,
+    headers: HeaderMap,
+    Path((id, request)): Path<(String, String)>,
+    Body(b): Body,
+) -> R {
+    let c = auth(&st, &headers, "run")?;
+    let t = own_task(&st, &c, &id)?;
+    let r = st
+        .runners
+        .task(&t.id)
+        .ok_or_else(|| E::not_found("request"))?;
+    let n = r
+        .pending_request(&request)
+        .ok_or_else(|| E::not_found("request"))?;
+    let (method, params) = answer_for(&n, &request, &b)?;
+    rpc(&st, &c, &r, method, params).await?;
+    ok(json!({"answered": true}))
+}
+
+async fn task_cancel(State(st): St, headers: HeaderMap, Path(id): Path<String>) -> R {
+    let c = auth(&st, &headers, "run")?;
+    let mut t = task_for(&st, &c, &id, true)?;
+    // Its author, or an admin with the admin scope (a task gone astray).
+    if t.user_id != c.user.id {
+        if !c.user.is_admin() {
+            return Err(E::forbidden(
+                "only the person who made the task can do that",
+            ));
+        }
+        c.need("admin")?;
+    }
+    if t.status == "queued" && st.tasks.live(&t.id).is_none() {
+        t.status = "stopped".into();
+        t.error = Some("stopped before it started".into());
+        t.next_message = None;
+        t.finished = Some(super::db::now());
+        st.db.save_task(&c.user.org, &t)?;
+    } else if !st.tasks.cancel(&t.id) {
+        return Err(E::conflict("the task isn't running"));
+    }
+    st.db
+        .log(&c.user.org, &c.user.username, "task-stop", &t.title, &t.id);
+    ok(json!({"stopping": true, "id": t.id}))
+}
+
+async fn task_delete(State(st): St, headers: HeaderMap, Path(id): Path<String>, Query(q): Q) -> R {
+    let c = auth(&st, &headers, "run")?;
+    let t = own_task(&st, &c, &id)?;
+    if t.active() || st.tasks.live(&t.id).is_some() {
+        return Err(E::conflict("stop the task first"));
+    }
+    let delete_branch = q.get("delete_branch").map(|v| v == "true").unwrap_or(false);
+    let mut branch_deleted = false;
+    if t.base.is_some() {
+        let mut args = vec![
+            "remove",
+            "--project",
+            &t.project,
+            "--id",
+            &t.id,
+            "--branch",
+            &t.branch,
+        ];
+        if delete_branch {
+            args.push("--delete-branch");
+        }
+        let v = tasks::git_step(&st, &c.user, &args)
+            .await
+            .map_err(|e| E::conflict(format!("removing the task's copy failed: {e:#}")))?;
+        branch_deleted = v["branch_deleted"].as_bool().unwrap_or(false);
+    }
+    st.db.delete_task(&c.user.org, &t.id)?;
+    tasks::remove_files(&st.data, &t.id);
+    st.db.log(
+        &c.user.org,
+        &c.user.username,
+        "task-removed",
+        &t.title,
+        &t.id,
+    );
+    ok(json!({"deleted": true, "branch_deleted": branch_deleted}))
 }
 
 // ───────────────────────────── usage ─────────────────────────────
@@ -1524,7 +1983,7 @@ fn policy_out(st: &AppState, c: &Caller) -> Result<Value, E> {
     v["org_name"] = json!(st.db.org(&c.user.org)?.name);
     let l = st.org_limits(&c.user.org);
     // Set by the server operator; read-only here.
-    v["limits"] = json!({"sandboxes": l.sandboxes, "budget_usd": l.budget_usd});
+    v["limits"] = json!({"sandboxes": l.sandboxes, "budget_usd": l.budget_usd, "tasks": l.tasks});
     Ok(v)
 }
 

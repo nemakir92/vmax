@@ -40,6 +40,18 @@ pub struct SandboxSpec<'a> {
     pub gateway_base: &'a str,
     /// The internet-allowlist proxy's port, when it is on.
     pub egress_port: Option<u16>,
+    /// Names this sandbox among the person's: `u<id>` for their own, `t<task>` for a task run,
+    /// `x<random>` for a one-off command.
+    pub label: String,
+    /// What runs inside, after `vmax`: `serve --stdio` for a session sandbox.
+    pub args: Vec<String>,
+}
+
+impl SandboxSpec<'_> {
+    /// The arguments of a session sandbox.
+    pub fn serve() -> Vec<String> {
+        vec!["serve".into(), "--stdio".into()]
+    }
 }
 
 pub trait RunnerBackend: Send + Sync {
@@ -161,7 +173,7 @@ fn sandbox_env(
 }
 
 fn name_for(spec: &SandboxSpec) -> String {
-    format!("u{}", spec.user)
+    spec.label.clone()
 }
 
 // ───────────────────────────── bubblewrap ─────────────────────────────
@@ -286,9 +298,8 @@ impl RunnerBackend for Bwrap {
             "/work".into(),
             "--".into(),
             "/opt/vmax/vmax".into(),
-            "serve".into(),
-            "--stdio".into(),
         ]);
+        a.extend(spec.args.iter().cloned());
         // The environment (with the gateway token) is inherited through bwrap rather than put
         // on its command line, which any local user could read with `ps`.
         let mut c = tokio::process::Command::new(bwrap);
@@ -314,9 +325,7 @@ impl RunnerBackend for Unsandboxed {
         // For development only: no isolation. `vmax server start` refuses it unless asked.
         let (envs, _) = sandbox_env(&self.0, spec, "127.0.0.1");
         let mut c = tokio::process::Command::new(spec.vmax_bin);
-        c.args(["serve", "--stdio"])
-            .env_clear()
-            .current_dir(&spec.dirs.work);
+        c.args(&spec.args).env_clear().current_dir(&spec.dirs.work);
         for (k, v) in envs {
             let v = match k.as_str() {
                 "HOME" => spec.dirs.home.to_string_lossy().to_string(),
@@ -609,12 +618,8 @@ impl RunnerBackend for Docker {
         for (k, _) in &envs {
             a.extend(["-e".into(), k.clone()]);
         }
-        a.extend([
-            self.cfg.image.clone(),
-            exe.into(),
-            "serve".into(),
-            "--stdio".into(),
-        ]);
+        a.extend([self.cfg.image.clone(), exe.into()]);
+        a.extend(spec.args.iter().cloned());
         let mut c = tokio::process::Command::new(&self.cfg.cli);
         c.args(a).env_clear().envs(envs);
         // The Docker CLI's own settings.

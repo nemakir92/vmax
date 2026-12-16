@@ -37,6 +37,8 @@ const ADMIN_HTML: &str = include_str!("../server_page/admin.html");
 const PAGES_JS: &str = include_str!("../server_page/pages.js");
 const APP_JS: &str = include_str!("../server_page/app.js");
 const ADMIN_JS: &str = include_str!("../server_page/admin.js");
+const TASKS_HTML: &str = include_str!("../server_page/tasks.html");
+const TASKS_JS: &str = include_str!("../server_page/tasks.js");
 const SERVER_CSS: &str = include_str!("../server_page/server.css");
 const CHAT_JS: &str = include_str!("../../../../editors/vscode/media/chat.js");
 const CHAT_CSS: &str = include_str!("../../../../editors/vscode/media/chat.css");
@@ -147,6 +149,7 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/auth/sso", get(sso_start))
         .route("/auth/sso/callback", get(sso_callback))
         .route("/app", get(app_page))
+        .route("/tasks", get(tasks_page))
         .route("/cli", get(cli_page))
         .route("/admin", get(admin_page))
         .route("/admin/ops/", get(ops_page))
@@ -171,6 +174,10 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route(
             "/static/admin.js",
             get(|| async { asset("text/javascript", ADMIN_JS) }),
+        )
+        .route(
+            "/static/tasks.js",
+            get(|| async { asset("text/javascript", TASKS_JS) }),
         )
         .route(
             "/static/chat.js",
@@ -471,6 +478,13 @@ async fn app_page(State(st): St, headers: HeaderMap) -> Response {
     match current(&st, &headers) {
         Some(_) => html(APP_HTML.to_string()),
         None => Redirect::to("/login?next=/app").into_response(),
+    }
+}
+
+async fn tasks_page(State(st): St, headers: HeaderMap) -> Response {
+    match current(&st, &headers) {
+        Some(_) => html(TASKS_HTML.to_string()),
+        None => Redirect::to("/login?next=/tasks").into_response(),
     }
 }
 
@@ -1798,7 +1812,7 @@ async fn admin_overview(State(st): St, headers: HeaderMap) -> ApiResult {
     let limits = st.org_limits(&a.org);
     Ok(Json(json!({
         "org": st.db.org(&a.org)?,
-        "limits": {"sandboxes": limits.sandboxes, "budget_usd": limits.budget_usd},
+        "limits": {"sandboxes": limits.sandboxes, "budget_usd": limits.budget_usd, "tasks": limits.tasks},
         "users": users,
         "invites": st.db.invites(&a.org)?,
         "settings": rs,
@@ -1909,6 +1923,7 @@ pub(super) fn update_member(st: &AppState, a: &User, id: i64, b: &Value) -> Resu
     st.db.update_user(&a.org, id, &patch)?;
     if disable {
         st.runners.stop_user(id);
+        st.tasks.cancel_user(&a.org, id);
     }
     let mut changes: Vec<String> = vec![];
     for k in ["role", "active", "key_mode", "budget_usd", "name"] {

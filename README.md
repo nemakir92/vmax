@@ -204,7 +204,9 @@ and work as they would in VS Code; each gets a private sandboxed workspace. API 
 server: sessions reach models through a gateway that adds the organisation's key (or the person's
 own, if an admin allows it), enforces monthly budgets and an allowed-model list, and counts spend.
 Admins manage people, invites, keys, budgets, permission modes and the policy for every session
-from `/admin`, with [V-max Ops](docs/ops.md) built in.
+from `/admin`, with [V-max Ops](docs/ops.md) built in. People can also hand work to
+[background tasks](docs/tasks.md): an agent works on its own branch, in its own copy of the
+project, and asks on a task board when it needs them.
 
 ```bash
 sudo -u vmax vmax server init --data /var/lib/vmax-server --public-url https://vmax.example.com
@@ -221,7 +223,8 @@ docker compose -f deploy/docker/compose.yaml up -d
 ```
 
 See [docs/server.md](docs/server.md) for installation, HTTPS, sizing and the security model,
-[docs/docker.md](docs/docker.md) for Docker, and [docs/api.md](docs/api.md) for the API.
+[docs/docker.md](docs/docker.md) for Docker, [docs/tasks.md](docs/tasks.md) for tasks, and
+[docs/api.md](docs/api.md) for the API.
 
 **On AWS:** `deploy/aws` sets it all up with Terraform (CloudFront address, "Sign in with Google"
 through Cognito, an EC2 server that starts on demand and stops when idle, encrypted secrets,
