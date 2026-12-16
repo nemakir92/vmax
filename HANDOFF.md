@@ -7,7 +7,7 @@ the landing page as the website (`web/`, `mkdocs.yml`, hosted from `deploy/site`
 
 ## Where things stand
 
-- **Current release: v0.24.0** on `main` (tag `v0.24.0`), including the AWS deployment (`deploy/aws`). V-max was
+- **Current release: v0.24.1** on `main` (tag `v0.24.1`), including the AWS deployment (`deploy/aws`). V-max was
   called **Ved** in v0.10–v0.12 and **Venus Code** up to v0.9.0; both renames were clean breaks (no settings migration). Everything listed in `CHANGELOG.md` is shipped.
 - Repository: https://github.com/nemakir92/vmax (public). Owner: `nemakir92`.
 - CI, Release and Docs workflows are green; GitHub Pages is on (source: GitHub Actions).
@@ -36,6 +36,7 @@ the landing page as the website (`web/`, `mkdocs.yml`, hosted from `deploy/site`
 | 0.20.0 | Project K step 1 (K1): organisations and memberships in V-max Server, a `Store` trait (`server/db/`) over SQLite and Postgres (row-level security), in-place upgrade with `vmax.db.pre-k` backup |
 | 0.21.0 | K2: projects as records (sharing with teams or the organisation), teams, viewer role, `vmax server org`, per-organisation data keys (`server/keys.rs`), cross-tenant suite (`python/tests/test_server_tenants.py`) |
 | 0.22.0 | K3: API v1 (`server/api.rs`, route table → OpenAPI), API keys with scopes, sessions over the runner (`runner::Client`), SSE events, rate limits, idempotency; web app on v1; `docs/api.md`, `python/tests/test_api.py` |
+| 0.24.1 | Fix: the Windows build (the Docker sandbox's account and ownership calls are Unix-only; `own_ids`, `is_root`, `give` in `server/sandbox.rs`) |
 | 0.24.0 | K5: background tasks (`server/tasks.rs`: scheduler and runs; `task_git.rs`: `vmax task-git`, the Git steps run inside the sandbox), task sandboxes and one-off commands in `server/runner.rs`, schema 4 (`tasks`), tasks in API v1, the task board (`server_page/tasks.html`, `tasks.js`); `python/tests/test_tasks.py` (bubblewrap, or Docker with `VMAX_TEST_RUNNER_IMAGE`) |
 | 0.23.0 | K4: runner interface (`server/sandbox.rs`: bwrap, docker, none), Docker sandboxes on an internal network, compose install and images (`deploy/docker/`, Release `images` job), saas profile and `vmax server org limits`; `python/tests/test_server_docker.py` (needs Docker and `VMAX_TEST_RUNNER_IMAGE`) |
 | 0.9.0 | Monitoring (now V-max Ops): `vmax ops` web page, privacy-safe usage log, team view, richer audit/OTel records |

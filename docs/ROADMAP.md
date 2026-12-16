@@ -96,7 +96,7 @@ Phase 2 builds the experiences on those foundations:
 
 | Release | Contents | Status |
 |---|---|---|
-| K5 (v0.24) | Background tasks: each in its own sandbox and Git worktree, on its own branch; a task board in the web app with approvals, follow-ups, diffs and logs; tasks in API v1; per-organisation task limits | Shipped |
+| K5 (v0.24, 0.24.1) | Background tasks: each in its own sandbox and Git worktree, on its own branch; a task board in the web app with approvals, follow-ups, diffs and logs; tasks in API v1; per-organisation task limits | Shipped |
 | K6 | TypeScript SDK for API v1 (projects, sessions, tasks, live events) | Planned |
 | K7 | JetBrains plugin on `vmax serve` and `vmax login --server` | Planned |
 | K8 | Team dashboard: an organisation's tasks, sessions, spend and waiting approvals in one place | Planned |

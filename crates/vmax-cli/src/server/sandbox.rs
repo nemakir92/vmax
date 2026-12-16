@@ -342,6 +342,46 @@ impl RunnerBackend for Unsandboxed {
 
 // ───────────────────────────── Docker ─────────────────────────────
 
+/// The server's own account. Windows has none of these; Docker sandboxes there use the
+/// image's account.
+fn own_ids() -> (u32, u32) {
+    #[cfg(unix)]
+    {
+        // SAFETY: getuid/getgid have no preconditions.
+        unsafe { (libc::getuid(), libc::getgid()) }
+    }
+    #[cfg(not(unix))]
+    {
+        (1000, 1000)
+    }
+}
+
+/// Whether the server runs as root (it can then hand folders to the sandbox account).
+fn is_root() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Gives a file or folder to the sandbox account.
+fn give(path: &Path, uid: u32, gid: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::chown(path, Some(uid), Some(gid))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, uid, gid);
+        Ok(())
+    }
+}
+
 pub struct Docker {
     sb: SandboxCfg,
     cfg: DockerCfg,
@@ -407,8 +447,7 @@ impl Docker {
                 return (a, b.flatten().unwrap_or(a));
             }
         }
-        // SAFETY: getuid/getgid have no preconditions.
-        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        let (uid, gid) = own_ids();
         if uid == 0 {
             (1000, 1000)
         } else {
@@ -502,8 +541,7 @@ impl RunnerBackend for Docker {
         // The sandbox account must own the person's folders and read its files. The server can
         // hand them over only when it runs as root; otherwise sandboxes run as the server's own
         // account (the default), which owns them already.
-        // SAFETY: geteuid has no preconditions.
-        if unsafe { libc::geteuid() } != 0 {
+        if !is_root() {
             return Ok(());
         }
         let (uid, gid) = self.user();
@@ -525,7 +563,7 @@ impl RunnerBackend for Docker {
         }
         for p in paths {
             if p.exists() && !super::runner::is_link(&p) {
-                std::os::unix::fs::chown(&p, Some(uid), Some(gid))
+                give(&p, uid, gid)
                     .with_context(|| format!("giving {} to the sandbox account", p.display()))?;
             }
         }
@@ -533,10 +571,9 @@ impl RunnerBackend for Docker {
     }
 
     fn adopt(&self, path: &Path) {
-        // SAFETY: geteuid has no preconditions.
-        if unsafe { libc::geteuid() } == 0 && !super::runner::is_link(path) {
+        if is_root() && !super::runner::is_link(path) {
             let (uid, gid) = self.user();
-            let _ = std::os::unix::fs::chown(path, Some(uid), Some(gid));
+            let _ = give(path, uid, gid);
         }
     }
 

@@ -3,6 +3,11 @@
 All notable changes. Versions follow [semantic versioning](https://semver.org); before 1.0, minor
 versions may change behaviour.
 
+## 0.24.1
+- Fix: `vmax` builds on Windows again. The Docker sandbox added in 0.23.0 used Unix-only calls
+  (account ids, root check, handing folders to the sandbox account) without guarding them; on
+  Windows they now do nothing.
+
 ## 0.24.0
 **V-max Server: background tasks and the task board (Project K, step 5)**
 - Tasks: an agent works on its own, in its own copy of a project (a Git worktree in
